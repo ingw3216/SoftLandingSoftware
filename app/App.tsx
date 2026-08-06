@@ -100,6 +100,7 @@ const PHYSIOLOGY_PREP_SECONDS = 5;
 // once per second. Hardware timing stays intact without repainting the entire
 // interface for every heartbeat.
 const PHYSIOLOGY_UI_INTERVAL_MS = 1000;
+const EMERGENCY_STOP_RETRY_MS = 350;
 
 type PhysiologyWindowPhase = 'idle' | 'preparing' | 'collecting' | 'ready';
 
@@ -183,6 +184,7 @@ const App: React.FC = () => {
 
   // State for Reset functionality
   const [isResetting, setIsResetting] = useState<boolean>(false);
+  const [emergencyStopActive, setEmergencyStopActive] = useState<boolean>(false);
 
   // Memory Bank Animation State
   const [hasNewMemory, setHasNewMemory] = useState<boolean>(false);
@@ -1180,6 +1182,44 @@ const App: React.FC = () => {
     }
   };
 
+  const handleEmergencyStop = () => {
+    setEmergencyStopActive(true);
+    setPreferences((previous) => ({
+      ...previous,
+      enableLight: false,
+      enableWind: false,
+      enableSound: false,
+    }));
+
+    document.querySelectorAll('audio').forEach((audio) => {
+      audio.volume = 0;
+      audio.pause();
+    });
+
+    const allOffBlePayload = {
+      light: { color: '#000000', brightness: 0, effect: 'solid', breath_cycle: 0 },
+      fan: { motor_max: 0, motor_min: 0, motor_breath_cycle: 0 },
+    };
+    const sendAllOff = async () => {
+      const writes: Promise<unknown>[] = [];
+      if (serialWriter) writes.push(serialWriter.write('{"p":false}\n'));
+      if (bleCharacteristic) {
+        writes.push(bleCharacteristic.writeValue(
+          new TextEncoder().encode(JSON.stringify(allOffBlePayload)),
+        ));
+      }
+      await Promise.allSettled(writes);
+    };
+
+    void sendAllOff();
+    window.setTimeout(() => void sendAllOff(), EMERGENCY_STOP_RETRY_MS);
+    logInteraction({
+      eventType: 'emergency_stop',
+      timestamp: new Date().toISOString(),
+      deadlineMs: 500,
+    });
+  };
+
   const handleExportJSON = () => {
     const dataToExport = {
       inputMode,
@@ -1336,6 +1376,17 @@ const App: React.FC = () => {
           </div>
         </div>
       </header>
+
+      <button
+        type="button"
+        onClick={handleEmergencyStop}
+        aria-pressed={emergencyStopActive}
+        className="fixed bottom-6 right-6 z-[100] rounded-full border-4 border-white bg-rose-600 px-6 py-4 text-base font-black text-white shadow-2xl shadow-rose-300/60 transition-colors hover:bg-rose-700 focus:outline-none focus:ring-4 focus:ring-rose-300"
+      >
+        {emergencyStopActive
+          ? (language === 'zh' ? '已全部停止' : 'All stopped')
+          : (language === 'zh' ? '一键停止' : 'Stop all')}
+      </button>
 
       {/* Main Layout Area */}
       <div className="flex flex-1 overflow-hidden relative">
