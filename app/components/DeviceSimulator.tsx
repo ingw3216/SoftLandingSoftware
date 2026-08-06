@@ -7,7 +7,6 @@ interface DeviceSimulatorProps {
   preferences: OutputPreferences;
   language: Language;
   sensoryLoad: number;
-  fusionStatus?: string;
   strategy: 'Soothing';
   bleCharacteristic: any; // Received from App.tsx
   serialWriter: any;      // Received from App.tsx for Serial (Arduino)
@@ -16,7 +15,7 @@ interface DeviceSimulatorProps {
   onResetSent: () => void; // Callback to App.tsx when reset command is sent
 }
 
-const DeviceSimulator: React.FC<DeviceSimulatorProps> = ({ params, preferences, language, sensoryLoad, fusionStatus, strategy, bleCharacteristic, serialWriter, onResendBle, isResetting, onResetSent }) => {
+const DeviceSimulator: React.FC<DeviceSimulatorProps> = ({ params, preferences, language, sensoryLoad, strategy, bleCharacteristic, serialWriter, onResendBle, isResetting, onResetSent }) => {
   // 1. Safety Check: If params is missing/null, don't crash.
   if (!params) {
       return <div className="p-4 text-center text-stone-400">Waiting for parameters...</div>;
@@ -373,11 +372,6 @@ const DeviceSimulator: React.FC<DeviceSimulatorProps> = ({ params, preferences, 
             <span className="inline-block rounded-full border border-sky-100 bg-sky-50 px-8 py-3 text-lg font-bold text-sky-600 shadow-sm">
                 {strategy}
             </span>
-            {fusionStatus && (
-              <p className="mt-2 text-xs font-mono text-stone-400">
-                {fusionStatus.replaceAll('_', ' ')}
-              </p>
-            )}
         </div>
 
         {/* Resend Device Button */}

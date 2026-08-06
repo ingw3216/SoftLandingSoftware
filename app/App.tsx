@@ -2043,7 +2043,6 @@ const App: React.FC = () => {
                           preferences={preferences}
                           language={language}
                           sensoryLoad={aiResult.sensory_intent?.sensory_load ?? aiResult.stress_score ?? 35}
-                          fusionStatus={aiResult.fusion?.status}
                           strategy={aiResult.strategy}
                           bleCharacteristic={bleCharacteristic}
                           serialWriter={serialWriter}
