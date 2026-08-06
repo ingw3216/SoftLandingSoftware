@@ -1,0 +1,8 @@
+.DS_Store
+.runtime-logs/
+app/.env.local
+app/node_modules/
+app/dist/
+app/logs/
+app/research_logs/
+*.log

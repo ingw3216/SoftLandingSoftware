@@ -1,0 +1,273 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  __testables,
+  buildAnalysisPrompt,
+  composeAnalysisResponse,
+} from './analysisEngine.js';
+
+const preferences = {
+  soothingGradient: { start: '#00FFFF', end: '#0066FF' },
+  maxMotorSpeed: 180,
+  minMotorSpeed: 60,
+  allowFlash: false,
+  minBrightness: 40,
+  maxBrightness: 120,
+  minVolume: 64,
+  maxVolume: 102,
+  preferredBreathCycle: 7,
+  userInstructions: '',
+  aiLearnedPreferences: '',
+  enableLight: true,
+  enableWind: true,
+  enableSound: true,
+};
+
+const makeSamples = (ibiPattern, count = 60, startSecond = 0, isSimulated = false) =>
+  Array.from({ length: count }, (_, index) => {
+    const ibiMs = ibiPattern[index % ibiPattern.length];
+    return {
+      timestamp: new Date(Date.UTC(2026, 7, 7, 0, 0, startSecond + index)).toISOString(),
+      ibiMs,
+      heartRateBpm: 60000 / ibiMs,
+      rmssdMs: 999, // The engine must recompute window RMSSD from IBI.
+      isSimulated,
+    };
+  });
+
+const physiology = {
+  source: 'AuraFlowDevice',
+  measurementKind: 'PPG_PRV',
+  baselineCapturedAt: '2026-08-07T00:01:00.000Z',
+  currentWindowStartedAt: '2026-08-07T00:01:30.000Z',
+  baselineSamples: makeSamples([950, 850], 60, 0),
+  samples: makeSamples([755, 745], 60, 120),
+};
+
+const rawExtraction = {
+  narrative_state: {
+    explicit_emotions: [{ label: 'anxious', evidence: 'I feel anxious' }],
+    self_reported_activation: 'high',
+    activation_evidence: 'very keyed up',
+    support_need: 'a quieter, nature-like atmosphere',
+    support_evidence: 'I want a quiet forest ambience',
+    uncertainty: 'low',
+  },
+  sensory_intent: {
+    sensory_load_level: 'low',
+    sensory_load_evidence: 'quiet',
+    openness_level: 'high',
+    openness_evidence: 'forest ambience',
+    rhythmicity_level: 'low',
+    rhythmicity_evidence: 'quiet',
+    palette_position_level: 'unspecified',
+    palette_position_evidence: '',
+    sound_character: 'forest',
+    sound_character_evidence: 'forest ambience',
+    requested_color: '#0000FF',
+    requested_color_evidence: 'blue light',
+    requested_track: 'forest_ambient.mp3',
+    requested_track_evidence: 'forest ambience',
+    avoid: [{ value: 'flashing', evidence: 'Avoid flashing' }],
+  },
+  sound_query: null,
+};
+
+const baseRequest = (inputMode = 'hrv_context', preferenceOverrides = {}) => ({
+  inputMode,
+  physiology: inputMode === 'hrv_context' ? physiology : undefined,
+  context: 'I feel anxious and very keyed up. I want a quiet forest ambience and blue light. Avoid flashing.',
+  preferences: { ...preferences, ...preferenceOverrides },
+  language: 'en',
+  availableSounds: ['forest_ambient.mp3', 'ocean_waves.mp3'],
+});
+
+test('context-only validation discards supplied physiology', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    physiology,
+  });
+  assert.equal(request.physiology, null);
+});
+
+test('PPG-derived PRV mode requires distinct baseline and current windows', () => {
+  assert.throws(
+    () => __testables.validateRequest({ ...baseRequest(), physiology: { samples: physiology.samples } }),
+    /baselineSamples/,
+  );
+  assert.throws(
+    () => __testables.validateRequest({
+      ...baseRequest(),
+      physiology: { ...physiology, baselineSamples: physiology.baselineSamples.slice(0, 16) },
+    }),
+    /at least 30/,
+  );
+  assert.throws(
+    () => __testables.validateRequest({
+      ...baseRequest(),
+      physiology: { ...physiology, currentWindowStartedAt: '2026-08-07T00:00:30.000Z' },
+    }),
+    /comparison window must start after baseline capture/,
+  );
+});
+
+test('model prompt contains narrative evidence but no physiological sample values', () => {
+  const request = __testables.validateRequest(baseRequest());
+  request.physiology.samples[0].ibiMs = 987.123;
+  const prompt = buildAnalysisPrompt(request);
+
+  assert.match(prompt, /I feel anxious/);
+  assert.doesNotMatch(prompt, /987\.123/);
+  assert.match(prompt, /Do NOT calculate or return a stress score/);
+  assert.match(prompt, /Do NOT generate light, fan, audio, or hardware parameters/);
+});
+
+test('ungrounded emotion, activation, color, and track claims are removed', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const ungrounded = structuredClone(rawExtraction);
+  ungrounded.narrative_state.explicit_emotions = [{ label: 'angry', evidence: 'I am furious' }];
+  ungrounded.narrative_state.activation_evidence = 'I am shaking';
+  ungrounded.sensory_intent.requested_color_evidence = 'red light';
+  ungrounded.sensory_intent.requested_track_evidence = 'ocean sounds';
+
+  const normalized = __testables.normalizeModelOutput(ungrounded, request);
+  assert.deepEqual(normalized.narrativeState.explicitEmotions, []);
+  assert.equal(normalized.narrativeState.selfReportedActivation, 'unclear');
+  assert.equal(normalized.sensoryIntent.requested_color, null);
+  assert.equal(normalized.sensoryIntent.requested_track, '');
+  assert.ok(normalized.warnings.includes('ungrounded_emotion_removed'));
+});
+
+test('grounded categorical intent is converted to fixed versioned values', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const normalized = __testables.normalizeModelOutput(rawExtraction, request);
+  assert.equal(normalized.sensoryIntent.sensory_load, 20);
+  assert.equal(normalized.sensoryIntent.openness, 80);
+  assert.equal(normalized.sensoryIntent.rhythmicity, 20);
+  assert.equal(normalized.sensoryIntent.palette_position, 50);
+  assert.equal(normalized.sensoryIntent.derivation.openness.evidence, 'forest ambience');
+});
+
+test('physiology is recomputed from IBI and reported as a descriptive change only', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const result = __testables.analyzePhysiology(request.physiology);
+
+  assert.equal(result.measurementKind, 'PPG_PRV');
+  assert.equal(result.quality, 'good');
+  assert.equal(result.change.direction, 'activation_like');
+  assert.notEqual(result.baseline.rmssdMs, 999);
+  assert.match(result.interpretationBoundary, /no discrete emotion or diagnosis/i);
+});
+
+test('device warm-up intervals remain usable when live RMSSD is not ready', () => {
+  const warmupPhysiology = structuredClone(physiology);
+  warmupPhysiology.baselineSamples.slice(0, 16).forEach((sample) => { sample.rmssdMs = null; });
+  warmupPhysiology.samples.slice(0, 16).forEach((sample) => { sample.rmssdMs = null; });
+
+  const request = __testables.validateRequest({ ...baseRequest(), physiology: warmupPhysiology });
+  const result = __testables.analyzePhysiology(request.physiology);
+
+  assert.equal(request.physiology.baselineSamples[0].rmssdMs, null);
+  assert.equal(result.baseline.sampleCount, 60);
+  assert.ok(Number.isFinite(result.baseline.rmssdMs));
+});
+
+test('same intent maps deterministically inside user hardware bounds', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const first = composeAnalysisResponse(rawExtraction, request);
+  const second = composeAnalysisResponse(rawExtraction, request);
+
+  assert.deepEqual(first.parameters, second.parameters);
+  assert.equal(first.parameters.light.color, '#0000FF');
+  assert.ok(first.parameters.light.brightness >= preferences.minBrightness);
+  assert.ok(first.parameters.light.brightness <= preferences.maxBrightness);
+  assert.ok(first.parameters.wind.motor_min >= preferences.minMotorSpeed);
+  assert.ok(first.parameters.wind.motor_max <= preferences.maxMotorSpeed);
+  assert.ok(first.parameters.sound.volume >= preferences.minVolume / 255);
+  assert.ok(first.parameters.sound.volume <= preferences.maxVolume / 255);
+  assert.equal(first.stress_score, undefined);
+});
+
+test('missing requested audio uses a recorded deterministic local fallback', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    availableSounds: ['ocean_waves.mp3'],
+  });
+  const result = composeAnalysisResponse(rawExtraction, request);
+  assert.equal(result.parameters.sound.track, 'ocean_waves.mp3');
+  assert.equal(result.sound_query, null);
+  assert.ok(result.mapping_trace.applied_constraints.includes(
+    'requested_sound_unavailable_local_fallback_used',
+  ));
+});
+
+test('narrative and physiology conflict remains visible and requires confirmation', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const lowActivation = structuredClone(rawExtraction);
+  lowActivation.narrative_state.self_reported_activation = 'low';
+  lowActivation.narrative_state.activation_evidence = 'quiet';
+  request.context += ' I feel quiet.';
+
+  const result = composeAnalysisResponse(lowActivation, request);
+  assert.equal(result.fusion.status, 'conflicting_evidence');
+  assert.equal(result.fusion.requiresUserConfirmation, true);
+  assert.match(result.explanation.strategy_reasoning, /not forcibly merged/);
+});
+
+test('direct dimensional self-report has priority over activation extracted from prose', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest(),
+    selfReport: { valence: 3, arousal: 2, capturedAt: '2026-08-07T00:03:00Z' },
+  });
+  const result = composeAnalysisResponse(rawExtraction, request);
+
+  assert.equal(result.fusion.status, 'conflicting_evidence');
+  assert.equal(result.self_report.instrument, 'SAM-DERIVED-VALENCE-AROUSAL-1-7');
+  assert.match(result.explanation.data_analysis, /valence \*\*3\/7\*\* and arousal \*\*2\/7\*\*/);
+  assert.ok(result.mapping_trace.evidence_ids.includes('SELF-REPORT-SAM-1994'));
+});
+
+test('direct dimensional self-report rejects values outside the 1–7 scale', () => {
+  assert.throws(
+    () => __testables.validateRequest({
+      ...baseRequest(),
+      selfReport: { valence: 8, arousal: 4, capturedAt: '2026-08-07T00:03:00Z' },
+    }),
+    /integers from 1 to 7/,
+  );
+});
+
+test('disabled modalities produce zero actuator intensity', () => {
+  const request = __testables.validateRequest(baseRequest('context_only', {
+    enableLight: false,
+    enableWind: false,
+    enableSound: false,
+  }));
+  const result = composeAnalysisResponse(rawExtraction, request);
+
+  assert.equal(result.parameters.light.brightness, 0);
+  assert.equal(result.parameters.wind.motor_min, 0);
+  assert.equal(result.parameters.wind.motor_max, 0);
+  assert.equal(result.parameters.sound.volume, 0);
+  assert.deepEqual(result.mapping_trace.applied_constraints.sort(), [
+    'airflow_disabled',
+    'flash_prohibited',
+    'light_disabled',
+    'sound_disabled',
+  ]);
+});
+
+test('context-only user-facing explanation values contain no physiology claim', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const result = composeAnalysisResponse(rawExtraction, request);
+  const visibleValues = [
+    ...Object.values(result.explanation),
+    ...Object.entries(result.mapping_trace)
+      .filter(([key]) => key !== 'evidence_ids')
+      .flatMap(([, value]) => Array.isArray(value) ? value : [value]),
+  ].join(' ');
+
+  assert.equal(__testables.containsPhysiologyReference(visibleValues), false);
+  assert.equal(result.fusion.status, 'narrative_only');
+  assert.ok(result.mapping_trace.evidence_ids.includes('LLM-EXPLANATION-2023'));
+});

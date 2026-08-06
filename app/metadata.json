@@ -1,0 +1,7 @@
+{
+  "name": "AuraFLow",
+  "description": "An AI-powered application that translates HRV data and context into ambient environmental controls (Light, Wind, Sound) to visualize and manage stress.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}
