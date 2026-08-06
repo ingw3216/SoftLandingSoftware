@@ -3,7 +3,7 @@ import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { analyzeStressData } from './services/geminiService';
 import { exportToJson } from './utils/fileUtils';
 import { getTexts } from './utils/translations';
-import { AiResponse, OutputPreferences, InputMode, Language, PhysiologyInput, PhysiologySample, SelfReportInput } from './types';
+import { AiOutputParams, AiResponse, OutputPreferences, InputMode, Language, PhysiologyInput, PhysiologySample, SelfReportInput } from './types';
 import VoiceInput from './components/VoiceInput';
 import MemoryBank from './components/MemoryBank';
 import MusicSearchToast from './components/MusicSearchToast';
@@ -101,6 +101,8 @@ const PHYSIOLOGY_PREP_SECONDS = 5;
 // interface for every heartbeat.
 const PHYSIOLOGY_UI_INTERVAL_MS = 1000;
 const EMERGENCY_STOP_RETRY_MS = 350;
+const EXPERIENCE_DURATION_SECONDS = 5 * 60;
+const EXPERIENCE_FADE_SECONDS = 10;
 
 type PhysiologyWindowPhase = 'idle' | 'preparing' | 'collecting' | 'ready';
 
@@ -185,6 +187,9 @@ const App: React.FC = () => {
   // State for Reset functionality
   const [isResetting, setIsResetting] = useState<boolean>(false);
   const [emergencyStopActive, setEmergencyStopActive] = useState<boolean>(false);
+  const [experienceStatus, setExperienceStatus] = useState<'idle' | 'running' | 'ended'>('idle');
+  const [experienceRemaining, setExperienceRemaining] = useState(EXPERIENCE_DURATION_SECONDS);
+  const [experienceEndReason, setExperienceEndReason] = useState<'completed' | 'stopped' | null>(null);
 
   // Memory Bank Animation State
   const [hasNewMemory, setHasNewMemory] = useState<boolean>(false);
@@ -216,6 +221,66 @@ const App: React.FC = () => {
 
   // Sound Library State
   const [soundLibrary, setSoundLibrary] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (!aiResult) {
+      setExperienceStatus('idle');
+      setExperienceRemaining(EXPERIENCE_DURATION_SECONDS);
+      setExperienceEndReason(null);
+      return;
+    }
+    setEmergencyStopActive(false);
+    setExperienceStatus('running');
+    setExperienceRemaining(EXPERIENCE_DURATION_SECONDS);
+    setExperienceEndReason(null);
+  }, [aiResult]);
+
+  useEffect(() => {
+    if (experienceStatus !== 'running') return;
+    const timer = window.setInterval(() => {
+      setExperienceRemaining((previous) => {
+        if (previous > 1) return previous - 1;
+        setExperienceStatus('ended');
+        setExperienceEndReason('completed');
+        setPreferences((current) => ({
+          ...current,
+          enableLight: false,
+          enableWind: false,
+          enableSound: false,
+        }));
+        document.querySelectorAll('audio').forEach((audio) => {
+          audio.volume = 0;
+          audio.pause();
+        });
+        return 0;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [experienceStatus]);
+
+  const experienceParams = useMemo<AiOutputParams | null>(() => {
+    if (!aiResult) return null;
+    const fadeFactor = experienceStatus === 'ended'
+      ? 0
+      : experienceStatus === 'running' && experienceRemaining <= EXPERIENCE_FADE_SECONDS
+        ? experienceRemaining / EXPERIENCE_FADE_SECONDS
+        : 1;
+    return {
+      light: {
+        ...aiResult.parameters.light,
+        brightness: Math.round(aiResult.parameters.light.brightness * fadeFactor),
+      },
+      wind: {
+        ...aiResult.parameters.wind,
+        motor_max: Math.round(aiResult.parameters.wind.motor_max * fadeFactor),
+        motor_min: Math.round(aiResult.parameters.wind.motor_min * fadeFactor),
+      },
+      sound: {
+        ...aiResult.parameters.sound,
+        volume: aiResult.parameters.sound.volume * fadeFactor,
+      },
+    };
+  }, [aiResult, experienceRemaining, experienceStatus]);
 
   // Music Search Toast State
   const [musicSearchToast, setMusicSearchToast] = useState<{
@@ -1184,6 +1249,9 @@ const App: React.FC = () => {
 
   const handleEmergencyStop = () => {
     setEmergencyStopActive(true);
+    setExperienceStatus('ended');
+    setExperienceRemaining(0);
+    setExperienceEndReason('stopped');
     setPreferences((previous) => ({
       ...previous,
       enableLight: false,
@@ -1921,6 +1989,37 @@ const App: React.FC = () => {
             {aiResult ? (
               <div className="animate-fade-in space-y-8">
 
+                <section className="rounded-3xl border border-indigo-100 bg-white/80 px-6 py-5 shadow-sm" aria-live="polite">
+                  {experienceStatus === 'running' ? (
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <p className="font-bold text-stone-800">
+                          {experienceRemaining <= EXPERIENCE_FADE_SECONDS
+                            ? (language === 'zh' ? '环境正在渐降至零' : 'The ambience is fading to zero')
+                            : (language === 'zh' ? '环境体验进行中' : 'Ambience experience in progress')}
+                        </p>
+                        <p className="mt-1 text-sm text-stone-500">
+                          {language === 'zh' ? '体验将在倒计时结束时自动停止。' : 'The experience stops automatically when the countdown ends.'}
+                        </p>
+                      </div>
+                      <div className="font-mono text-3xl font-black tabular-nums text-indigo-700">
+                        {Math.floor(experienceRemaining / 60)}:{String(experienceRemaining % 60).padStart(2, '0')}
+                      </div>
+                    </div>
+                  ) : (
+                    <div>
+                      <p className="text-xl font-black text-stone-800">
+                        {experienceEndReason === 'stopped'
+                          ? (language === 'zh' ? '环境体验已停止。' : 'The ambience experience has stopped.')
+                          : (language === 'zh' ? '环境体验已结束。' : 'The ambience experience has ended.')}
+                      </p>
+                      <p className="mt-1 text-sm text-stone-500">
+                        {language === 'zh' ? '灯光、风和声音均已归零。' : 'Light, airflow, and sound are now at zero.'}
+                      </p>
+                    </div>
+                  )}
+                </section>
+
                 {/* Collapsible Device Simulator Section - Glassmorphism */}
                 <div className="bg-white/70 backdrop-blur-xl rounded-[2.5rem] border border-white/60 shadow-[0_8px_32px_rgba(255,255,255,0.5)] overflow-hidden">
                    <div
@@ -1940,7 +2039,7 @@ const App: React.FC = () => {
                    <div className={`transition-all duration-700 ease-in-out border-t border-white/40 ${isSimulatorOpen ? 'max-h-[1400px] opacity-100 p-8' : 'max-h-0 opacity-0 p-0 overflow-hidden'}`}>
                        <React.Suspense fallback={<div className="p-8 text-center text-sm text-stone-400">{language === 'zh' ? '正在加载环境控制面板…' : 'Loading environment controls…'}</div>}>
                        <DeviceSimulator
-                          params={aiResult.parameters}
+                          params={experienceParams || aiResult.parameters}
                           preferences={preferences}
                           language={language}
                           sensoryLoad={aiResult.sensory_intent?.sensory_load ?? aiResult.stress_score ?? 35}
