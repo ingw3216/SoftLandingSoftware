@@ -93,16 +93,38 @@ const ExplanationView: React.FC<ExplanationViewProps> = ({
           </div>
 
           {physiology ? (
-            <div className="rounded-xl bg-stone-100 px-3 py-2 font-mono text-xs">
-              baseline samples: {physiology.baseline.sampleCount}<br />
-              baseline window: {formatNumber(physiology.baseline.durationSeconds, 0)} s<br />
-              baseline RMSSD: {formatNumber(physiology.baseline.rmssdMs)} ms<br />
-              current samples: {physiology.current.sampleCount}<br />
-              current window: {formatNumber(physiology.current.durationSeconds, 0)} s<br />
-              current RMSSD: {formatNumber(physiology.current.rmssdMs)} ms<br />
-              lnRMSSD change: {formatNumber(physiology.change?.lnRmssd, 2)}<br />
-              physiology quality: {physiology.quality}<br />
-              physiology direction: {physiology.change?.direction || '--'}
+            <div className="space-y-2">
+              {(['baseline', 'reflection', 'settling'] as const).map((name) => {
+                const phase = physiology.phases?.[name] || (name === 'baseline'
+                  ? physiology.baseline
+                  : name === 'reflection'
+                    ? physiology.current
+                    : null);
+                if (!phase) return null;
+                return (
+                  <div key={name} className="rounded-xl bg-stone-100 px-3 py-2 font-mono text-xs">
+                    {name} · {phase.quality} · {phase.windowCount ?? '--'} win<br />
+                    samples: {phase.sampleCount} / {formatNumber(phase.durationSeconds, 0)} s<br />
+                    HR: {formatNumber(phase.meanHeartRateBpm ?? phase.medianHeartRateBpm)} bpm ·
+                    RMSSD: {formatNumber(phase.rmssdMs)} ms<br />
+                    SDNN: {formatNumber(phase.sdnnMs)} ms{phase.sdnnReportable ? '' : ' (report-only, needs ≥120 s)'}<br />
+                    corrected beats: {formatNumber((phase.correctedFraction ?? 0) * 100, 1)}%
+                  </div>
+                );
+              })}
+              <div className="rounded-xl bg-stone-100 px-3 py-2 font-mono text-xs">
+                arousal (reflection vs baseline): {physiology.contrasts?.arousal?.direction || physiology.change?.direction || '--'}<br />
+                {'  '}lnRMSSD z: {formatNumber(physiology.contrasts?.arousal?.zLnRmssd, 2)} · HR z: {formatNumber(physiology.contrasts?.arousal?.zHeartRate, 2)} ({physiology.contrasts?.arousal?.method || '--'})<br />
+                {physiology.contrasts?.recovery ? (
+                  <>
+                    recovery (settling vs reflection): {physiology.contrasts.recovery.direction}<br />
+                    {'  '}lnRMSSD z: {formatNumber(physiology.contrasts.recovery.zLnRmssd, 2)} · HR z: {formatNumber(physiology.contrasts.recovery.zHeartRate, 2)} ({physiology.contrasts.recovery.method})<br />
+                  </>
+                ) : (
+                  <>recovery (settling vs reflection): not yet captured<br /></>
+                )}
+                physiology quality: {physiology.quality}
+              </div>
             </div>
           ) : (
             <p className="font-mono text-xs">physiology: not collected</p>

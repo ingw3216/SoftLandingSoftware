@@ -2,6 +2,18 @@
 export type Language = 'en' | 'zh';
 export type InputMode = 'hrv_context' | 'context_only';
 
+// 困境二: structured, guided-reflection narrative. The single free-text stressor
+// box is replaced by four (optionally five) parallel evidence-based prompts. The
+// pipeline still consumes a combined labeled string (see combineNarrative in
+// App.tsx) as `context`, but grounding/prompt-building read the labeled fields.
+export interface NarrativeInput {
+  situate: string;   // facts / primary appraisal
+  naming: string;    // affect labeling
+  reframe: string;   // self-distancing + reappraisal
+  meaning: string;   // secondary appraisal + meaning-making
+  retell?: string;   // optional coherent retell
+}
+
 export interface PhysiologySample {
   timestamp: string;
   ibiMs: number;
@@ -13,13 +25,32 @@ export interface PhysiologySample {
   isSimulated: boolean;
 }
 
+export type PhysiologyPhaseName = 'baseline' | 'reflection' | 'settling';
+
+export interface PhysiologyPhaseCapture {
+  startedAt: string;
+  endedAt: string;
+  samples: PhysiologySample[];
+}
+
 export interface PhysiologyInput {
   source: 'AuraFlowDevice' | 'MindEase';
   measurementKind: 'PPG_PRV';
-  baselineCapturedAt: string;
-  currentWindowStartedAt: string;
-  baselineSamples: PhysiologySample[];
-  samples: PhysiologySample[];
+  // Three tagged phases (困境一 / P0). baseline = quiet reference before
+  // narration; reflection = captured during narration; settling = captured
+  // during the multi-sensory experience (optional, filled after the experience).
+  phases?: {
+    baseline: PhysiologyPhaseCapture;
+    reflection: PhysiologyPhaseCapture;
+    settling: PhysiologyPhaseCapture | null;
+  };
+  // Backward-compatible two-window fields. baselineSamples == baseline phase,
+  // samples == reflection phase. Kept optional so old saved sessions load.
+  baselineCapturedAt?: string;
+  currentWindowStartedAt?: string;
+  baselineSamples?: PhysiologySample[];
+  samples?: PhysiologySample[];
+  settlingSamples?: PhysiologySample[];
 }
 
 export interface SelfReportInput {
@@ -119,27 +150,62 @@ export interface NarrativeState {
   uncertainty: 'low' | 'medium' | 'high';
 }
 
-export interface PhysiologyWindowSummary {
+export type PhysiologyDirection = 'activation_like' | 'recovery_like' | 'stable' | 'mixed' | 'insufficient';
+
+export interface PhysiologyPhaseSummary {
+  label: PhysiologyPhaseName;
+  windowCount: number;
+  discardedWindows: number;
   sampleCount: number;
   durationSeconds: number;
-  medianHeartRateBpm: number;
-  rmssdMs: number;
-  lnRmssd: number;
-  irregularJumpRate: number;
+  // Phase value = median across that phase's 60 s windows.
+  meanHeartRateBpm: number | null;
+  // Legacy alias of meanHeartRateBpm (kept for saved sessions / audit panel).
+  medianHeartRateBpm: number | null;
+  rmssdMs: number | null;
+  lnRmssd: number | null;
+  sdnnMs: number | null;
+  sdnnReportable: boolean; // SDNN needs >= 120 s phase to be reported.
+  correctedFraction: number | null;
   simulated: boolean;
+  quality: 'good' | 'limited' | 'simulated' | 'insufficient';
+  qualityReasons: string[];
+}
+
+export interface PhysiologyContrast {
+  comparison: 'reflection_vs_baseline' | 'settling_vs_reflection';
+  zLnRmssd: number | null;
+  zHeartRate: number | null;
+  lnRmssdDelta: number | null;
+  heartRateFraction: number | null;
+  meaningfulChangeThreshold: number;
+  method: 'within_subject_z' | 'descriptive_margin' | 'insufficient';
+  direction: PhysiologyDirection;
 }
 
 export interface PhysiologyState {
   measurementKind: 'PPG_PRV';
   quality: 'good' | 'limited' | 'simulated' | 'insufficient';
   qualityReasons: string[];
-  baseline: PhysiologyWindowSummary;
-  current: PhysiologyWindowSummary;
+  // Backward-compatible aliases: baseline == baseline phase, current == reflection phase.
+  baseline: PhysiologyPhaseSummary;
+  current: PhysiologyPhaseSummary;
+  phases: {
+    baseline: PhysiologyPhaseSummary;
+    reflection: PhysiologyPhaseSummary;
+    settling: PhysiologyPhaseSummary | null;
+  };
   change: {
-    heartRateFraction: number;
-    heartRatePercent: number;
-    lnRmssd: number;
-    direction: 'activation_like' | 'recovery_like' | 'stable' | 'mixed' | 'insufficient';
+    heartRateFraction: number | null;
+    heartRatePercent: number | null;
+    lnRmssd: number | null;
+    zHeartRate: number | null;
+    zLnRmssd: number | null;
+    direction: PhysiologyDirection;
+  };
+  contrasts: {
+    arousal: PhysiologyContrast;
+    recovery: PhysiologyContrast | null;
   };
   interpretationBoundary: string;
   evidenceIds: string[];

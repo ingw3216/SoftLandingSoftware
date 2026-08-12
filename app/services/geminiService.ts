@@ -1,4 +1,4 @@
-import { OutputPreferences, AiResponse, InputMode, Language, PhysiologyInput, SelfReportInput } from '../types';
+import { OutputPreferences, AiResponse, InputMode, Language, PhysiologyInput, SelfReportInput, NarrativeInput } from '../types';
 import { blobToBase64 } from '../utils/fileUtils';
 
 const ANALYSIS_TIMEOUT_MS = 35_000;
@@ -58,6 +58,11 @@ export const processVoiceInput = async (audioBlob: Blob, language: Language): Pr
 export const analyzeStressData = async (
   inputMode: InputMode,
   physiology: PhysiologyInput | null,
+  narrative: NarrativeInput,
+  // Combined, labeled string derived from the structured narrative. Sent as
+  // `context` to keep the server/prompt contract stable; the structured
+  // `narrative` is sent alongside so grounding/prompt-building can use the
+  // labeled sub-fields.
   context: string,
   selfReport: SelfReportInput | null,
   preferences: OutputPreferences,
@@ -78,6 +83,7 @@ export const analyzeStressData = async (
         inputMode,
         physiology: inputMode === 'hrv_context' ? physiology : undefined,
         context,
+        narrative,
         selfReport: selfReport || undefined,
         preferences,
         language,

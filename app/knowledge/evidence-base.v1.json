@@ -8,6 +8,7 @@
     "explanation": "User-facing explanations are assembled from the recorded decision trace, not generated as free-form post-hoc rationales."
   },
   "physiology_policy": {
+    "policy_schema": "three-phase-within-subject-v1",
     "measurement_label": "PPG-derived PRV",
     "firmware_rmssd_calibration_intervals": 17,
     "minimum_intervals": 30,
@@ -19,7 +20,27 @@
       "heart_rate_fraction": 0.05,
       "ln_rmssd": 0.05
     },
-    "note": "The 60-second window and change margins are transparent exploratory prototype choices, not diagnostic or population norms. The firmware's 17-interval RMSSD calibration is not a statistical sufficiency criterion. Confirmatory use should select duration per metric, consider 4-5 minute recordings, and calibrate against ECG in the target protocol.",
+    "phase_target_seconds": {
+      "baseline": 180,
+      "reflection": 120,
+      "settling": 300
+    },
+    "reflection_min_warn_seconds": 120,
+    "sdnn_report_min_seconds": 120,
+    "rolling_window_seconds": 60,
+    "rolling_window_step_seconds": 30,
+    "artifact_correction": {
+      "range_min_ms": 300,
+      "range_max_ms": 2000,
+      "malik_threshold": 0.2,
+      "sensitivity": { "low": 0.45, "medium": 0.25, "strong": 0.15 },
+      "quality_warn_fraction": 0.05,
+      "window_discard_fraction": 0.2
+    },
+    "within_subject_z": {
+      "meaningful_change_threshold": 1.0
+    },
+    "note": "The 60-second rolling window (step 30 s), the within-subject z threshold (|z| >= 1), the artifact-correction thresholds, and the phase target durations are transparent exploratory prototype choices, not diagnostic or population norms. Contrasts are within-subject and baseline-referenced; no absolute cut-offs are used. The firmware's 17-interval RMSSD calibration is not a statistical sufficiency criterion. Confirmatory use should select duration per metric, consider 4-5 minute recordings, and calibrate against ECG in the target protocol.",
     "evidence_ids": [
       "HRV-GUIDELINES-2024",
       "HRV-STANDARDS-1996",

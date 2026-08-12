@@ -180,6 +180,21 @@ const median = (values) => {
     : sorted[middle];
 };
 
+const mean = (values) => (values.length
+  ? values.reduce((sum, value) => sum + value, 0) / values.length
+  : 0);
+
+// Sample standard deviation (n-1). Returns 0 for fewer than two values so a
+// degenerate baseline yields SD 0 and the caller falls back to descriptive
+// margins instead of dividing by zero.
+const sampleStd = (values) => {
+  if (values.length < 2) return 0;
+  const average = mean(values);
+  const variance = values.reduce((sum, value) => sum + ((value - average) ** 2), 0) /
+    (values.length - 1);
+  return Math.sqrt(variance);
+};
+
 const lerp = (minimum, maximum, normalized) => minimum + ((maximum - minimum) * clamp(normalized, 0, 1));
 
 const parseHex = (value, fallback = '#0066FF') => {
@@ -204,11 +219,21 @@ const containsPhysiologyReference = (text) =>
 
 const normalizeSourceText = (text) => String(text || '').replace(/\s+/gu, ' ').trim().toLocaleLowerCase();
 
-const collectUserAuthoredText = (request) => [
-  request.context,
-  request.negotiationFeedback,
-  request.preferences?.userInstructions,
-].filter(Boolean).join('\n');
+const collectUserAuthoredText = (request) => {
+  const narrative = request.narrative || {};
+  return [
+    request.context,
+    // Include every guided-reflection box so verbatim grounded-evidence matching
+    // spans the whole 困境二 narrative, not just the combined blob.
+    narrative.situate,
+    narrative.naming,
+    narrative.reframe,
+    narrative.meaning,
+    narrative.retell,
+    request.negotiationFeedback,
+    request.preferences?.userInstructions,
+  ].filter(Boolean).join('\n');
+};
 
 const evidenceIsGrounded = (evidence, request) => {
   const needle = normalizeSourceText(evidence);
@@ -251,6 +276,19 @@ const validateRequest = (request) => {
   const context = typeof request.context === 'string' ? request.context.trim() : '';
   if (!context) throw new Error('A reflection narrative is required.');
 
+  // 困境二: optional structured guided-reflection narrative. When present it is
+  // normalized to strings so grounding and prompt-building can read the labeled
+  // sub-fields. Old callers that only send `context` keep working (narrative=null).
+  const narrative = request.narrative && typeof request.narrative === 'object'
+    ? {
+      situate: String(request.narrative.situate || ''),
+      naming: String(request.narrative.naming || ''),
+      reframe: String(request.narrative.reframe || ''),
+      meaning: String(request.narrative.meaning || ''),
+      retell: String(request.narrative.retell || ''),
+    }
+    : null;
+
   if (!request.preferences || typeof request.preferences !== 'object') {
     throw new Error('Output preferences are required.');
   }
@@ -290,29 +328,68 @@ const validateRequest = (request) => {
     if (!request.physiology) {
       throw new Error('PPG-derived PRV mode requires a quiet baseline and a separate reflection window.');
     }
-    const baselineSamples = validateSamples(
-      request.physiology.baselineSamples,
-      'physiology.baselineSamples',
+    const raw = request.physiology;
+    // Accept the three-phase shape (raw.phases) and the legacy two-window shape
+    // (raw.baselineSamples / raw.samples). Old saved sessions keep working.
+    const phasesInput = raw.phases && typeof raw.phases === 'object' ? raw.phases : null;
+    const baselineSource = phasesInput?.baseline?.samples ?? raw.baselineSamples;
+    const reflectionSource = phasesInput?.reflection?.samples ?? raw.samples;
+    const settlingSource = phasesInput?.settling?.samples ?? raw.settlingSamples ?? null;
+
+    const baselineSamples = validateSamples(baselineSource, 'physiology.baselineSamples');
+    const samples = validateSamples(reflectionSource, 'physiology.samples');
+    let settlingSamples = null;
+    if (Array.isArray(settlingSource) && settlingSource.length > 0) {
+      // Settling is optional (captured during the multi-sensory experience). When
+      // present it must meet the same minimum-interval bar as the other phases.
+      settlingSamples = validateSamples(settlingSource, 'physiology.settlingSamples');
+    }
+
+    const baselineCapturedAt = String(
+      phasesInput?.baseline?.endedAt ?? raw.baselineCapturedAt ?? '',
     );
-    const samples = validateSamples(request.physiology.samples, 'physiology.samples');
-    const baselineCapturedAt = String(request.physiology.baselineCapturedAt || '');
-    const currentWindowStartedAt = String(request.physiology.currentWindowStartedAt || '');
+    const currentWindowStartedAt = String(
+      phasesInput?.reflection?.startedAt ?? raw.currentWindowStartedAt ?? '',
+    );
     const baselineCapturedMs = Date.parse(baselineCapturedAt);
     const currentWindowStartedMs = Date.parse(currentWindowStartedAt);
     if (!Number.isFinite(baselineCapturedMs) || !Number.isFinite(currentWindowStartedMs) ||
       currentWindowStartedMs <= baselineCapturedMs) {
       throw new Error('physiology window timestamps must be valid and the comparison window must start after baseline capture.');
     }
-    if (samples.some((sample) => Date.parse(sample.timestamp) <= currentWindowStartedMs)) {
-      throw new Error('physiology.samples must be collected after currentWindowStartedAt.');
+    // Reflection is captured continuously during narration, so its first sample
+    // may coincide with the window start; only reject samples strictly earlier.
+    if (samples.some((sample) => Date.parse(sample.timestamp) < currentWindowStartedMs)) {
+      throw new Error('physiology.samples must be collected during or after the reflection window start.');
     }
+
     physiology = {
-      source: request.physiology.source || 'AuraFlowDevice',
+      source: raw.source || 'AuraFlowDevice',
       measurementKind: 'PPG_PRV',
       baselineCapturedAt,
       currentWindowStartedAt,
       baselineSamples,
       samples,
+      settlingSamples,
+      phases: {
+        baseline: {
+          samples: baselineSamples,
+          startedAt: String(phasesInput?.baseline?.startedAt ?? ''),
+          endedAt: baselineCapturedAt,
+        },
+        reflection: {
+          samples,
+          startedAt: currentWindowStartedAt,
+          endedAt: String(phasesInput?.reflection?.endedAt ?? ''),
+        },
+        settling: settlingSamples
+          ? {
+            samples: settlingSamples,
+            startedAt: String(phasesInput?.settling?.startedAt ?? ''),
+            endedAt: String(phasesInput?.settling?.endedAt ?? ''),
+          }
+          : null,
+      },
     };
   }
 
@@ -320,6 +397,7 @@ const validateRequest = (request) => {
     ...request,
     inputMode,
     context,
+    narrative,
     preferences,
     selfReport,
     physiology,
@@ -370,57 +448,366 @@ const assessWindowQuality = (summary) => {
   return { level, reasons };
 };
 
+// --- 困境一 / P0-physiology: three-phase capture + local analysis ---------
+//
+// All maths below run in local JS only. Physiology is never sent to the LLM and
+// (in P0) never drives a hardware/sensory parameter. The pipeline is:
+//   raw IBI -> artifact correction -> 60 s rolling windows (step 30 s)
+//   -> per-window metrics -> phase value = median across windows
+//   -> within-subject, baseline-referenced z contrasts.
+
+const PHYSIOLOGY_SENSITIVITY = evidenceBase.physiology_policy.artifact_correction.sensitivity;
+
+// C. Artifact correction. Pure function over an RR/IBI array (milliseconds).
+// Range-filters implausible beats, flags beats that deviate from the local
+// median by more than `threshold`, then corrects missed / extra / ectopic
+// beats. Returns the corrected series and the corrected fraction.
+const correctRR = (rrInput, sensitivity) => {
+  const config = evidenceBase.physiology_policy.artifact_correction;
+  const threshold = Number.isFinite(Number(sensitivity))
+    ? Number(sensitivity)
+    : (PHYSIOLOGY_SENSITIVITY[sensitivity] ?? config.malik_threshold);
+  const raw = rrInput.map(Number).filter((value) => Number.isFinite(value) && value > 0);
+  const total = raw.length;
+  if (total === 0) return { corrected: [], correctedFraction: 0, correctedCount: 0, total: 0 };
+
+  // 1. Range filter: drop beats outside plausible physiological limits.
+  const ranged = raw.filter((rr) => rr >= config.range_min_ms && rr <= config.range_max_ms);
+  let correctedCount = total - ranged.length;
+
+  const corrected = [];
+  for (let index = 0; index < ranged.length; index += 1) {
+    const rr = ranged[index];
+    // 2. Adaptive Malik/median: local median of up to 5 surrounding accepted beats.
+    const start = Math.max(0, index - 2);
+    const end = Math.min(ranged.length, index + 3);
+    const neighbourhood = [];
+    for (let j = start; j < end; j += 1) {
+      if (j !== index) neighbourhood.push(ranged[j]);
+    }
+    const localMedian = neighbourhood.length ? median(neighbourhood) : rr;
+    if (localMedian > 0 && Math.abs(rr - localMedian) > threshold * localMedian) {
+      // 3. Correct.
+      correctedCount += 1;
+      if (rr > 1.5 * localMedian) {
+        // Missed beat: RR ~= 2x neighbours -> split into two equal halves.
+        corrected.push(rr / 2, rr / 2);
+      } else if (rr < 0.75 * localMedian && index + 1 < ranged.length) {
+        // Extra beat: RR ~= 0.5x -> merge with the following interval.
+        corrected.push(rr + ranged[index + 1]);
+        index += 1;
+      } else {
+        // Isolated ectopic: linear interpolation from neighbours (local median).
+        corrected.push(localMedian);
+      }
+    } else {
+      corrected.push(rr);
+    }
+  }
+
+  return {
+    corrected,
+    correctedFraction: round(correctedCount / total, 4),
+    correctedCount,
+    total,
+  };
+};
+
+// B. Per-window metrics from a corrected RR array.
+const windowMetricsFromRr = (correctedRr) => {
+  const differences = correctedRr.slice(1).map((value, index) => value - correctedRr[index]);
+  const rmssd = differences.length
+    ? Math.sqrt(differences.reduce((sum, diff) => sum + (diff ** 2), 0) / differences.length)
+    : 0;
+  const averageRr = mean(correctedRr);
+  const sdnn = sampleStd(correctedRr);
+  return {
+    meanHeartRateBpm: averageRr > 0 ? 60000 / averageRr : 0,
+    rmssdMs: rmssd,
+    sdnnMs: sdnn,
+    lnRmssd: Math.log(Math.max(rmssd, 0.001)),
+  };
+};
+
+// B. Segment a phase's samples into 60 s windows sliding every 30 s. A window is
+// kept only when it covers at least the minimum comparable duration and its
+// corrected-beat fraction is under the discard threshold.
+const buildRollingWindows = (samples, sensitivity) => {
+  const policy = evidenceBase.physiology_policy;
+  const windowSeconds = policy.rolling_window_seconds;
+  const stepSeconds = policy.rolling_window_step_seconds;
+  const minCoverage = policy.minimum_comparable_window_seconds;
+  const discardFraction = policy.artifact_correction.window_discard_fraction;
+
+  const sorted = [...samples].sort((left, right) =>
+    Date.parse(left.timestamp) - Date.parse(right.timestamp));
+  if (sorted.length === 0) return { windows: [], discarded: 0 };
+  const firstMs = Date.parse(sorted[0].timestamp);
+  const lastMs = Date.parse(sorted[sorted.length - 1].timestamp);
+
+  const windows = [];
+  let discarded = 0;
+  for (
+    let windowStart = firstMs;
+    windowStart <= Math.max(firstMs, lastMs - (minCoverage * 1000)) + 1;
+    windowStart += stepSeconds * 1000
+  ) {
+    const windowEnd = windowStart + (windowSeconds * 1000);
+    const windowSamples = sorted.filter((sample) => {
+      const t = Date.parse(sample.timestamp);
+      return t >= windowStart && t < windowEnd;
+    });
+    if (windowSamples.length < 2) continue;
+    const rawRr = windowSamples.map((sample) => sample.ibiMs);
+    const coverageSeconds = rawRr.reduce((sum, value) => sum + value, 0) / 1000;
+    if (coverageSeconds < minCoverage) continue;
+    const { corrected, correctedFraction } = correctRR(rawRr, sensitivity);
+    if (correctedFraction > discardFraction || corrected.length < 2) {
+      discarded += 1;
+      continue;
+    }
+    const metrics = windowMetricsFromRr(corrected);
+    windows.push({
+      startedAt: new Date(windowStart).toISOString(),
+      coverageSeconds: round(coverageSeconds, 1),
+      sampleCount: windowSamples.length,
+      correctedFraction,
+      simulated: windowSamples.some((sample) => sample.isSimulated),
+      ...metrics,
+    });
+  }
+  return { windows, discarded };
+};
+
+// Phase value = median across that phase's kept windows (robust to a bad window).
+const summarizePhase = (samples, label, sensitivity) => {
+  const policy = evidenceBase.physiology_policy;
+  const { windows, discarded } = buildRollingWindows(samples || [], sensitivity);
+  const durationSeconds = round((samples || [])
+    .reduce((sum, sample) => sum + sample.ibiMs, 0) / 1000, 1);
+  const simulated = (samples || []).some((sample) => sample.isSimulated);
+
+  if (windows.length === 0) {
+    return {
+      label,
+      windowCount: 0,
+      discardedWindows: discarded,
+      sampleCount: (samples || []).length,
+      durationSeconds,
+      meanHeartRateBpm: null,
+      medianHeartRateBpm: null,
+      rmssdMs: null,
+      lnRmssd: null,
+      sdnnMs: null,
+      sdnnReportable: false,
+      correctedFraction: null,
+      simulated,
+      quality: 'insufficient',
+      qualityReasons: ['no_usable_window'],
+      windowLnRmssd: [],
+      windowHeartRate: [],
+    };
+  }
+
+  const windowLnRmssd = windows.map((window) => window.lnRmssd);
+  const windowHeartRate = windows.map((window) => window.meanHeartRateBpm);
+  const correctedFraction = round(median(windows.map((window) => window.correctedFraction)), 4);
+  const meanHeartRateBpm = round(median(windowHeartRate), 1);
+  const rmssdMs = round(median(windows.map((window) => window.rmssdMs)), 2);
+  const lnRmssd = round(median(windowLnRmssd), 3);
+  const sdnnMs = round(median(windows.map((window) => window.sdnnMs)), 2);
+  const sdnnReportable = durationSeconds >= policy.sdnn_report_min_seconds;
+
+  const qualityReasons = [];
+  if (correctedFraction > policy.artifact_correction.quality_warn_fraction) {
+    qualityReasons.push('elevated_corrected_beats');
+  }
+  if (durationSeconds < policy.minimum_comparable_window_seconds) qualityReasons.push('short_phase');
+  if (simulated) qualityReasons.push('simulated_data');
+  let quality = 'good';
+  if (simulated) quality = 'simulated';
+  else if (qualityReasons.length > 0) quality = 'limited';
+
+  return {
+    label,
+    windowCount: windows.length,
+    discardedWindows: discarded,
+    sampleCount: (samples || []).length,
+    durationSeconds,
+    // meanHeartRateBpm is the phase value (median across window means). The
+    // legacy field name medianHeartRateBpm is kept as an alias for saved
+    // sessions and the audit panel.
+    meanHeartRateBpm,
+    medianHeartRateBpm: meanHeartRateBpm,
+    rmssdMs,
+    lnRmssd,
+    sdnnMs,
+    sdnnReportable,
+    correctedFraction,
+    simulated,
+    quality,
+    qualityReasons,
+    windowLnRmssd,
+    windowHeartRate,
+  };
+};
+
+// D. Within-subject, baseline-referenced contrast. z = (phaseValue - mean(ref
+// windows)) / SD(ref windows), computed for lnRMSSD and HR. Direction uses the
+// existing enum: activation = RMSSD down / HR up; recovery = RMSSD up / HR down.
+const directionFromChange = (lnDown, lnUp, hrUp, hrDown) => {
+  const activation = lnDown || hrUp;
+  const recovery = lnUp || hrDown;
+  if (activation && recovery) return 'mixed';
+  if (activation) return 'activation_like';
+  if (recovery) return 'recovery_like';
+  return 'stable';
+};
+
+const buildContrast = (comparison, phase, reference) => {
+  const threshold = evidenceBase.physiology_policy.within_subject_z.meaningful_change_threshold;
+  const margins = evidenceBase.physiology_policy.descriptive_change_margins;
+  if (!phase || phase.windowCount === 0 || !reference || reference.windowCount === 0) {
+    return {
+      comparison,
+      zLnRmssd: null,
+      zHeartRate: null,
+      lnRmssdDelta: null,
+      heartRateFraction: null,
+      meaningfulChangeThreshold: threshold,
+      method: 'insufficient',
+      direction: 'insufficient',
+    };
+  }
+
+  const lnRefMean = mean(reference.windowLnRmssd);
+  const hrRefMean = mean(reference.windowHeartRate);
+  const lnRefSd = sampleStd(reference.windowLnRmssd);
+  const hrRefSd = sampleStd(reference.windowHeartRate);
+  const lnRmssdDelta = round(phase.lnRmssd - lnRefMean, 3);
+  const heartRateFraction = hrRefMean > 0
+    ? round((phase.meanHeartRateBpm - hrRefMean) / hrRefMean, 3)
+    : null;
+
+  // z path requires a usable reference SD (>= 2 reference windows, non-zero SD).
+  const zPossible = lnRefSd > 0 && hrRefSd > 0;
+  if (zPossible) {
+    const zLnRmssd = round((phase.lnRmssd - lnRefMean) / lnRefSd, 2);
+    const zHeartRate = round((phase.meanHeartRateBpm - hrRefMean) / hrRefSd, 2);
+    const direction = directionFromChange(
+      zLnRmssd <= -threshold,
+      zLnRmssd >= threshold,
+      zHeartRate >= threshold,
+      zHeartRate <= -threshold,
+    );
+    return {
+      comparison,
+      zLnRmssd,
+      zHeartRate,
+      lnRmssdDelta,
+      heartRateFraction,
+      meaningfulChangeThreshold: threshold,
+      method: 'within_subject_z',
+      direction,
+    };
+  }
+
+  // Fallback when the reference has too few / zero-variance windows: use the
+  // descriptive change margins on the median difference so a direction is still
+  // derivable. z is reported as null so the audit panel shows the method used.
+  const direction = directionFromChange(
+    lnRmssdDelta <= -margins.ln_rmssd,
+    lnRmssdDelta >= margins.ln_rmssd,
+    (heartRateFraction ?? 0) >= margins.heart_rate_fraction,
+    (heartRateFraction ?? 0) <= -margins.heart_rate_fraction,
+  );
+  return {
+    comparison,
+    zLnRmssd: null,
+    zHeartRate: null,
+    lnRmssdDelta,
+    heartRateFraction,
+    meaningfulChangeThreshold: threshold,
+    method: 'descriptive_margin',
+    direction,
+  };
+};
+
+// Normalize a validated physiology payload into the three tagged phases.
+const resolvePhases = (physiology) => {
+  const phases = physiology.phases || {};
+  const baselineSamples = phases.baseline?.samples || physiology.baselineSamples || [];
+  const reflectionSamples = phases.reflection?.samples || physiology.samples || [];
+  const settlingSamples = phases.settling?.samples || physiology.settlingSamples || null;
+  return {
+    baseline: baselineSamples,
+    reflection: reflectionSamples,
+    settling: Array.isArray(settlingSamples) && settlingSamples.length ? settlingSamples : null,
+  };
+};
+
 const analyzePhysiology = (physiology) => {
   if (!physiology) return null;
-  const baseline = summarizeIbiWindow(physiology.baselineSamples);
-  const current = summarizeIbiWindow(physiology.samples);
-  const baselineQuality = assessWindowQuality(baseline);
-  const currentQuality = assessWindowQuality(current);
-  const qualityLevels = [baselineQuality.level, currentQuality.level];
-  const quality = qualityLevels.includes('insufficient')
+  const tagged = resolvePhases(physiology);
+  const baseline = summarizePhase(tagged.baseline, 'baseline');
+  const reflection = summarizePhase(tagged.reflection, 'reflection');
+  const settling = tagged.settling ? summarizePhase(tagged.settling, 'settling') : null;
+
+  const phaseQualities = [baseline.quality, reflection.quality, settling?.quality].filter(Boolean);
+  const quality = phaseQualities.includes('insufficient')
     ? 'insufficient'
-    : qualityLevels.includes('simulated')
+    : phaseQualities.includes('simulated')
       ? 'simulated'
-      : qualityLevels.includes('limited')
+      : phaseQualities.includes('limited')
         ? 'limited'
         : 'good';
 
-  const hrChangeFraction = (current.medianHeartRateBpm - baseline.medianHeartRateBpm) /
-    baseline.medianHeartRateBpm;
-  const lnRmssdChange = current.lnRmssd - baseline.lnRmssd;
-  const margins = evidenceBase.physiology_policy.descriptive_change_margins;
+  // Contrast 1 (arousal check): reflection vs baseline.
+  const arousal = buildContrast('reflection_vs_baseline', reflection, baseline);
+  // Contrast 2 (recovery check): settling vs reflection.
+  const recovery = settling
+    ? buildContrast('settling_vs_reflection', settling, reflection)
+    : null;
 
-  let direction = 'mixed';
-  if (quality === 'insufficient') {
-    direction = 'insufficient';
-  } else if (
-    Math.abs(hrChangeFraction) < margins.heart_rate_fraction &&
-    Math.abs(lnRmssdChange) < margins.ln_rmssd
-  ) {
-    direction = 'stable';
-  } else if (
-    hrChangeFraction >= margins.heart_rate_fraction &&
-    lnRmssdChange <= -margins.ln_rmssd
-  ) {
-    direction = 'activation_like';
-  } else if (
-    hrChangeFraction <= -margins.heart_rate_fraction &&
-    lnRmssdChange >= margins.ln_rmssd
-  ) {
-    direction = 'recovery_like';
-  }
+  // Backward-compatible top-level `change` mirrors the arousal contrast so old
+  // consumers (audit panel, saved sessions) keep working.
+  const change = {
+    heartRateFraction: arousal.heartRateFraction,
+    heartRatePercent: arousal.heartRateFraction === null
+      ? null
+      : round(arousal.heartRateFraction * 100, 1),
+    lnRmssd: arousal.lnRmssdDelta,
+    zHeartRate: arousal.zHeartRate,
+    zLnRmssd: arousal.zLnRmssd,
+    direction: quality === 'insufficient' ? 'insufficient' : arousal.direction,
+  };
+
+  const stripWindows = (phase) => {
+    if (!phase) return null;
+    const { windowLnRmssd, windowHeartRate, ...rest } = phase;
+    return rest;
+  };
 
   return {
     measurementKind: 'PPG_PRV',
     quality,
-    qualityReasons: [...baselineQuality.reasons, ...currentQuality.reasons],
-    baseline,
-    current,
-    change: {
-      heartRateFraction: round(hrChangeFraction, 3),
-      heartRatePercent: round(hrChangeFraction * 100, 1),
-      lnRmssd: round(lnRmssdChange, 3),
-      direction,
+    qualityReasons: [
+      ...baseline.qualityReasons,
+      ...reflection.qualityReasons,
+      ...(settling?.qualityReasons || []),
+    ],
+    // Backward-compatible aliases used by the existing audit panel and tests.
+    baseline: stripWindows(baseline),
+    current: stripWindows(reflection),
+    phases: {
+      baseline: stripWindows(baseline),
+      reflection: stripWindows(reflection),
+      settling: stripWindows(settling),
+    },
+    change,
+    contrasts: {
+      arousal,
+      recovery,
     },
     interpretationBoundary: 'Descriptive autonomic evidence only; no discrete emotion or diagnosis is inferred.',
     evidenceIds: evidenceBase.physiology_policy.evidence_ids,
@@ -790,9 +1177,21 @@ const buildExplanation = (request, narrative, physiology, fusion, intent, parame
 
   let physiologyText = '';
   if (request.inputMode === 'hrv_context' && physiology) {
+    const fmt = (value, suffix = '') => (value === null || value === undefined ? '--' : `${value}${suffix}`);
+    const zText = physiology.change.zHeartRate === null
+      ? (isZh ? '（基线窗口不足，改用描述性阈值）' : ' (baseline windows insufficient; descriptive margin used)')
+      : (isZh
+        ? `（心率 z=${physiology.change.zHeartRate}，lnRMSSD z=${physiology.change.zLnRmssd}）`
+        : ` (HR z=${physiology.change.zHeartRate}, lnRMSSD z=${physiology.change.zLnRmssd})`);
+    const recovery = physiology.contrasts?.recovery;
+    const recoveryText = recovery
+      ? (isZh
+        ? ` 舒缓阶段相对反思阶段的恢复对比为 **${describeDirection(recovery.direction, 'zh')}**。`
+        : ` The settling-vs-reflection recovery contrast is **${describeDirection(recovery.direction, 'en')}**.`)
+      : '';
     physiologyText = isZh
-      ? ` 安静基线与反思后窗口均由 IBI 重新计算：中位心率由 **${physiology.baseline.medianHeartRateBpm}** 变为 **${physiology.current.medianHeartRateBpm} BPM**，lnRMSSD 变化为 **${physiology.change.lnRmssd}**；质量为 **${physiology.quality}**，呈现${describeDirection(physiology.change.direction, 'zh')}。这是 PPG 派生 PRV 的描述，不识别具体情绪。`
-      : ` IBI was recomputed separately for the quiet baseline and reflection window: median heart rate changed from **${physiology.baseline.medianHeartRateBpm}** to **${physiology.current.medianHeartRateBpm} BPM**, with an lnRMSSD change of **${physiology.change.lnRmssd}**. Quality is **${physiology.quality}**, showing ${describeDirection(physiology.change.direction, 'en')}. This PPG-derived PRV description does not identify a discrete emotion.`;
+      ? ` 逐 60 秒滑动窗口（步长 30 秒、经伪迹校正）在各阶段本地计算：基线中位心率 **${fmt(physiology.baseline.medianHeartRateBpm)}**，反思阶段 **${fmt(physiology.current.medianHeartRateBpm)} BPM**，lnRMSSD 变化 **${fmt(physiology.change.lnRmssd)}**${zText}；质量 **${physiology.quality}**，唤醒对比呈现${describeDirection(physiology.change.direction, 'zh')}。${recoveryText}这是被试内、以基线为参照的 PPG 派生 PRV 描述，不识别具体情绪。`
+      : ` Corrected 60 s rolling windows (30 s step) were computed locally per phase: baseline median heart rate **${fmt(physiology.baseline.medianHeartRateBpm)}**, reflection **${fmt(physiology.current.medianHeartRateBpm)} BPM**, lnRMSSD change **${fmt(physiology.change.lnRmssd)}**${zText}. Quality is **${physiology.quality}**; the arousal contrast shows ${describeDirection(physiology.change.direction, 'en')}.${recoveryText} This is a within-subject, baseline-referenced PPG-derived PRV description and does not identify a discrete emotion.`;
   }
 
   const fusionText = isZh
@@ -825,7 +1224,7 @@ const buildMappingTrace = (request, physiology, fusion, intent, parameters, appl
       : `叙述证据${request.selfReport ? '、SAM 维度自评' : ''}与 PPG 派生 PRV 分开处理；生理序列未发送给语言模型。`,
     model_rule: '语言模型只提取有原文证据的叙述状态并翻译感官意图，不生成压力分数、硬件参数或因果解释。',
     physiology_rule: physiology
-      ? `基线 ${physiology.baseline.sampleCount} 个间期 / ${physiology.baseline.durationSeconds} 秒；当前 ${physiology.current.sampleCount} 个间期 / ${physiology.current.durationSeconds} 秒；质量 ${physiology.quality}。`
+      ? `基线 ${physiology.baseline.sampleCount} 间期 / ${physiology.baseline.durationSeconds} 秒（${physiology.baseline.windowCount} 窗）；反思 ${physiology.current.sampleCount} 间期 / ${physiology.current.durationSeconds} 秒（${physiology.current.windowCount} 窗）；${physiology.phases?.settling ? `舒缓 ${physiology.phases.settling.sampleCount} 间期 / ${physiology.phases.settling.durationSeconds} 秒（${physiology.phases.settling.windowCount} 窗）；` : ''}质量 ${physiology.quality}。物理量仅本地计算，未用于硬件参数。`
       : '本模式不适用。',
     fusion_rule: `显式规则得到 ${fusion.status}；用户自述优先，冲突不自动裁决。`,
     sensory_intent_rule: `类别通过固定表转换为数值：${derivation}。`,
@@ -845,7 +1244,7 @@ const buildMappingTrace = (request, physiology, fusion, intent, parameters, appl
       : `Narrative evidence${request.selfReport ? ', the SAM dimensional self-report,' : ''} and PPG-derived PRV were processed separately; physiology was not sent to the language model.`,
     model_rule: 'The model only extracts grounded narrative evidence and translates sensory intent; it does not generate a stress score, hardware parameters, or causal explanation.',
     physiology_rule: physiology
-      ? `Baseline: ${physiology.baseline.sampleCount} intervals / ${physiology.baseline.durationSeconds}s; current: ${physiology.current.sampleCount} intervals / ${physiology.current.durationSeconds}s; quality: ${physiology.quality}.`
+      ? `Baseline: ${physiology.baseline.sampleCount} intervals / ${physiology.baseline.durationSeconds}s (${physiology.baseline.windowCount} windows); reflection: ${physiology.current.sampleCount} intervals / ${physiology.current.durationSeconds}s (${physiology.current.windowCount} windows); ${physiology.phases?.settling ? `settling: ${physiology.phases.settling.sampleCount} intervals / ${physiology.phases.settling.durationSeconds}s (${physiology.phases.settling.windowCount} windows); ` : ''}quality: ${physiology.quality}. Physiology is computed locally only and is not used for any hardware parameter.`
       : 'Not applicable in this mode.',
     fusion_rule: `Explicit rules returned ${fusion.status}; self-report has priority and conflicts are not automatically resolved.`,
     sensory_intent_rule: `Categories were converted through a fixed table: ${derivation}.`,
@@ -864,6 +1263,17 @@ const buildMappingTrace = (request, physiology, fusion, intent, parameters, appl
 
 export const buildAnalysisPrompt = (request) => {
   const explanationLanguage = request.language === 'zh' ? 'Simplified Chinese' : 'English';
+  // Present the 困境二 guided-reflection narrative as labeled sub-fields when the
+  // structured narrative is available; otherwise fall back to the single blob so
+  // older callers (and back-compat sessions) still work.
+  const narrative = request.narrative;
+  const narrativeBlock = narrative
+    ? `- Situation (facts / primary appraisal): ${JSON.stringify(narrative.situate || '')}
+    - Emotions named (affect labeling): ${JSON.stringify(narrative.naming || '')}
+    - Reframe (self-distanced observer view): ${JSON.stringify(narrative.reframe || '')}
+    - Control & meaning (secondary appraisal): ${JSON.stringify(narrative.meaning || '')}
+    - Coherent retell: ${JSON.stringify(narrative.retell || '')}`
+    : `- Reflection narrative: ${JSON.stringify(request.context)}`;
   return `
     You are SoftLanding's evidence-grounded narrative and sensory-intent extractor.
 
@@ -875,7 +1285,7 @@ export const buildAnalysisPrompt = (request) => {
     - Do NOT write a causal explanation or claim that an ambience will regulate the user.
 
     **User-authored evidence sources**
-    - Reflection narrative: ${JSON.stringify(request.context)}
+    ${narrativeBlock}
     - Current environment instructions: ${JSON.stringify(request.preferences.userInstructions || '')}
     - Negotiation feedback: ${JSON.stringify(request.negotiationFeedback || '')}
     - User palette start/end: ${request.preferences.soothingGradient?.start} → ${request.preferences.soothingGradient?.end}
@@ -1016,6 +1426,9 @@ export const __testables = {
   validateRequest,
   summarizeIbiWindow,
   assessWindowQuality,
+  correctRR,
+  buildRollingWindows,
+  summarizePhase,
   analyzePhysiology,
   normalizeModelOutput,
   fuseEvidence,

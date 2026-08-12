@@ -23,9 +23,12 @@ const preferences = {
   enableSound: true,
 };
 
-const makeSamples = (ibiPattern, count = 60, startSecond = 0, isSimulated = false) =>
+// Samples advance one wall-clock second each so that a phase spanning N seconds
+// yields N/30 - 1 sliding 60 s windows. `drift` injects cross-window variation
+// so the baseline window SD used by the within-subject z contrast is non-zero.
+const makeSamples = (ibiPattern, count = 60, startSecond = 0, isSimulated = false, drift = () => 0) =>
   Array.from({ length: count }, (_, index) => {
-    const ibiMs = ibiPattern[index % ibiPattern.length];
+    const ibiMs = ibiPattern[index % ibiPattern.length] + drift(index);
     return {
       timestamp: new Date(Date.UTC(2026, 7, 7, 0, 0, startSecond + index)).toISOString(),
       ibiMs,
@@ -35,13 +38,19 @@ const makeSamples = (ibiPattern, count = 60, startSecond = 0, isSimulated = fals
     };
   });
 
+const baselineDrift = (index) => Math.round(30 * Math.sin(index / 6));
+
+// Three tagged phases: a 3-min quiet baseline (higher variability / slower HR),
+// a reflection phase during narration (low variability / faster HR -> activation),
+// and a settling phase during the experience (recovering upward variability).
 const physiology = {
   source: 'AuraFlowDevice',
   measurementKind: 'PPG_PRV',
-  baselineCapturedAt: '2026-08-07T00:01:00.000Z',
-  currentWindowStartedAt: '2026-08-07T00:01:30.000Z',
-  baselineSamples: makeSamples([950, 850], 60, 0),
-  samples: makeSamples([755, 745], 60, 120),
+  baselineCapturedAt: '2026-08-07T00:03:20.000Z',
+  currentWindowStartedAt: '2026-08-07T00:03:25.000Z',
+  baselineSamples: makeSamples([950, 850], 200, 0, false, baselineDrift),
+  samples: makeSamples([755, 745], 130, 210),
+  settlingSamples: makeSamples([890, 870], 130, 350),
 };
 
 const rawExtraction = {
@@ -148,15 +157,51 @@ test('grounded categorical intent is converted to fixed versioned values', () =>
   assert.equal(normalized.sensoryIntent.derivation.openness.evidence, 'forest ambience');
 });
 
-test('physiology is recomputed from IBI and reported as a descriptive change only', () => {
+test('physiology is recomputed from IBI and reported as a within-subject change only', () => {
   const request = __testables.validateRequest(baseRequest());
   const result = __testables.analyzePhysiology(request.physiology);
 
   assert.equal(result.measurementKind, 'PPG_PRV');
   assert.equal(result.quality, 'good');
+  // Arousal contrast (reflection vs baseline) uses the within-subject z path
+  // because the drifting baseline provides several windows with non-zero SD.
   assert.equal(result.change.direction, 'activation_like');
+  assert.equal(result.contrasts.arousal.comparison, 'reflection_vs_baseline');
+  assert.equal(result.contrasts.arousal.method, 'within_subject_z');
+  assert.ok(Number.isFinite(result.contrasts.arousal.zHeartRate));
+  assert.ok(result.contrasts.arousal.zHeartRate >= 1);
+  assert.ok(result.contrasts.arousal.zLnRmssd <= -1);
   assert.notEqual(result.baseline.rmssdMs, 999);
+  assert.ok(result.baseline.windowCount >= 2);
+  // SDNN is computed but only reportable when the phase is long enough.
+  assert.ok(Number.isFinite(result.baseline.sdnnMs));
+  assert.equal(result.baseline.sdnnReportable, true);
   assert.match(result.interpretationBoundary, /no discrete emotion or diagnosis/i);
+});
+
+test('settling phase yields a within-subject recovery contrast', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const result = __testables.analyzePhysiology(request.physiology);
+
+  assert.ok(result.phases.settling);
+  assert.ok(result.contrasts.recovery);
+  assert.equal(result.contrasts.recovery.comparison, 'settling_vs_reflection');
+  // Settling has higher variability and lower HR than reflection.
+  assert.equal(result.contrasts.recovery.direction, 'recovery_like');
+});
+
+test('correctRR range-filters, flags artifacts, and reports a corrected fraction', () => {
+  const clean = Array.from({ length: 20 }, () => 800);
+  const cleanResult = __testables.correctRR(clean, 0.2);
+  assert.equal(cleanResult.correctedFraction, 0);
+  assert.equal(cleanResult.corrected.length, 20);
+
+  // One implausible short beat (out of range) plus one missed beat (~2x).
+  const dirty = [800, 800, 100, 800, 1600, 800, 800];
+  const dirtyResult = __testables.correctRR(dirty, 0.2);
+  assert.ok(dirtyResult.correctedFraction > 0);
+  // Missed beat is split into two, out-of-range beat dropped.
+  assert.ok(dirtyResult.corrected.every((rr) => rr >= 300 && rr <= 2000));
 });
 
 test('device warm-up intervals remain usable when live RMSSD is not ready', () => {
@@ -168,8 +213,41 @@ test('device warm-up intervals remain usable when live RMSSD is not ready', () =
   const result = __testables.analyzePhysiology(request.physiology);
 
   assert.equal(request.physiology.baselineSamples[0].rmssdMs, null);
-  assert.equal(result.baseline.sampleCount, 60);
+  assert.equal(result.baseline.sampleCount, 200);
   assert.ok(Number.isFinite(result.baseline.rmssdMs));
+});
+
+test('the three-phase input shape is accepted and validated per phase', () => {
+  const phaseRequest = {
+    ...baseRequest(),
+    physiology: {
+      source: 'AuraFlowDevice',
+      measurementKind: 'PPG_PRV',
+      phases: {
+        baseline: {
+          startedAt: '2026-08-07T00:00:00.000Z',
+          endedAt: '2026-08-07T00:03:20.000Z',
+          samples: makeSamples([950, 850], 200, 0, false, baselineDrift),
+        },
+        reflection: {
+          startedAt: '2026-08-07T00:03:25.000Z',
+          endedAt: '2026-08-07T00:05:40.000Z',
+          samples: makeSamples([755, 745], 130, 210),
+        },
+        settling: {
+          startedAt: '2026-08-07T00:05:50.000Z',
+          endedAt: '2026-08-07T00:08:00.000Z',
+          samples: makeSamples([890, 870], 130, 350),
+        },
+      },
+    },
+  };
+  const request = __testables.validateRequest(phaseRequest);
+  assert.equal(request.physiology.baselineSamples.length, 200);
+  assert.equal(request.physiology.phases.settling.samples.length, 130);
+  const result = __testables.analyzePhysiology(request.physiology);
+  assert.equal(result.change.direction, 'activation_like');
+  assert.ok(result.contrasts.recovery);
 });
 
 test('same intent maps deterministically inside user hardware bounds', () => {

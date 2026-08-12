@@ -3,7 +3,7 @@ import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { analyzeStressData } from './services/geminiService';
 import { exportToJson } from './utils/fileUtils';
 import { getTexts } from './utils/translations';
-import { AiOutputParams, AiResponse, OutputPreferences, InputMode, Language, PhysiologyInput, PhysiologySample, SelfReportInput } from './types';
+import { AiOutputParams, AiResponse, OutputPreferences, InputMode, Language, PhysiologyInput, PhysiologySample, SelfReportInput, NarrativeInput } from './types';
 import VoiceInput from './components/VoiceInput';
 import MemoryBank from './components/MemoryBank';
 import MusicSearchToast from './components/MusicSearchToast';
@@ -14,7 +14,61 @@ const DeviceSimulator = React.lazy(() => import('./components/DeviceSimulator'))
 const ExplanationView = React.lazy(() => import('./components/ExplanationView'));
 const NegotiationPanel = React.lazy(() => import('./components/NegotiationPanel'));
 
-const DEFAULT_CONTEXT = "";
+// 困境二: guided-reflection scaffold. The single stressor box is replaced by
+// four (optionally five) parallel titled boxes. Order is load-bearing for the
+// combined labeled string the pipeline consumes as `context`.
+const NARRATIVE_FIELDS = ['situate', 'naming', 'reframe', 'meaning', 'retell'] as const;
+
+const DEFAULT_NARRATIVE: NarrativeInput = {
+  situate: '', naming: '', reframe: '', meaning: '', retell: '',
+};
+
+const NARRATIVE_LABELS: Record<Language, Record<string, string>> = {
+  en: {
+    situate: 'Situation',
+    naming: 'Emotions named',
+    reframe: 'Reframe (observer view)',
+    meaning: 'Control & meaning',
+    retell: 'Retell',
+  },
+  zh: {
+    situate: '情境',
+    naming: '命名的情绪',
+    reframe: '换个角度（旁观视角）',
+    meaning: '掌控与意义',
+    retell: '复述',
+  },
+};
+
+// Derived, labeled combined string. Everything in the pipeline that used the old
+// flat `context` string keeps consuming this; empty when every box is empty so
+// the existing `!context.trim()` gates still block on a blank narrative.
+const combineNarrative = (narrative: NarrativeInput, language: Language): string =>
+  NARRATIVE_FIELDS
+    .map((field) => {
+      const value = (narrative[field] || '').trim();
+      return value ? `${NARRATIVE_LABELS[language][field]}: ${value}` : '';
+    })
+    .filter(Boolean)
+    .join('\n');
+
+const narrativeHasContent = (narrative: NarrativeInput): boolean =>
+  NARRATIVE_FIELDS.some((field) => (narrative[field] || '').trim().length > 0);
+
+// Restore an old flat `context` string or a structured narrative object without
+// crashing. A legacy flat string loads into box 1 (situate).
+const restoreNarrative = (raw: any): NarrativeInput => {
+  if (raw && typeof raw === 'object') {
+    return {
+      situate: typeof raw.situate === 'string' ? raw.situate : '',
+      naming: typeof raw.naming === 'string' ? raw.naming : '',
+      reframe: typeof raw.reframe === 'string' ? raw.reframe : '',
+      meaning: typeof raw.meaning === 'string' ? raw.meaning : '',
+      retell: typeof raw.retell === 'string' ? raw.retell : '',
+    };
+  }
+  return { ...DEFAULT_NARRATIVE, situate: typeof raw === 'string' ? raw : '' };
+};
 
 const DEFAULT_PREFERENCES: OutputPreferences = {
   soothingGradient: { start: "#cffafe", end: "#3b82f6" },
@@ -94,6 +148,11 @@ const takeRecentIbiWindow = (samples: PhysiologySample[], targetSeconds = 60) =>
 };
 
 const PHYSIOLOGY_WINDOW_SECONDS = 60;
+// 困境一 / P0: three tagged phases. baseline is now an explicit 3-minute quiet
+// reference; reflection is captured around narration; settling is captured
+// continuously (no user click) while the multi-sensory experience runs.
+const PHYSIOLOGY_BASELINE_SECONDS = 180;
+const REFLECTION_MIN_WARN_SECONDS = 120;
 const MIN_VALID_INTERVALS = 30;
 const PHYSIOLOGY_PREP_SECONDS = 5;
 // Keep every sensor sample in the ref, but commit a display snapshot at most
@@ -144,7 +203,10 @@ const App: React.FC = () => {
 
   // Inputs
   const [inputMode, setInputMode] = useState<InputMode>('hrv_context');
-  const [context, setContext] = useState<string>(DEFAULT_CONTEXT);
+  const [narrative, setNarrative] = useState<NarrativeInput>(DEFAULT_NARRATIVE);
+  // Combined labeled string consumed anywhere the pipeline used the single
+  // `context` string (session log, export, NegotiationPanel, gating, engine).
+  const context = useMemo(() => combineNarrative(narrative, language), [narrative, language]);
   const [selfReportEnabled, setSelfReportEnabled] = useState(false);
   const [selfReportValues, setSelfReportValues] = useState({ valence: 4, arousal: 4 });
 
@@ -172,6 +234,15 @@ const App: React.FC = () => {
   const currentWindowStartedAtRef = useRef<string | null>(null);
   const currentWindowPrepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeWindowRef = useRef<'baseline' | 'current' | null>(null);
+  // 困境二 / P0 reflection phase: captured CONTINUOUSLY during narration. The
+  // one-shot guard flips true when the user first interacts with any narrative
+  // box (after baseline is ready) and resets whenever the baseline is (re)taken.
+  const reflectionStartedRef = useRef<boolean>(false);
+  // 困境一 / P0 settling phase: captured continuously (no user click) while the
+  // multi-sensory experience runs. Boundaries are derived from experienceStatus.
+  const settlingStartedAtRef = useRef<string | null>(null);
+  const settlingSamplesRef = useRef<PhysiologySample[]>([]);
+  const [settlingSampleCount, setSettlingSampleCount] = useState(0);
   const [serialWarmupCount, setSerialWarmupCount] = useState(0);
   const [isVoiceBusy, setIsVoiceBusy] = useState(false);
   const [aiResult, setAiResult] = useState<AiResponse | null>(null);
@@ -258,6 +329,33 @@ const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [experienceStatus]);
 
+  // 困境一 / P0: continuous settling capture. When the experience starts running
+  // we mark the phase start; every physiology snapshot while it runs is tagged
+  // (by timestamp slice) into the settling buffer. No start/stop button is used
+  // — the boundaries come from the existing experienceStatus interaction events.
+  useEffect(() => {
+    if (experienceStatus === 'running') {
+      if (!settlingStartedAtRef.current) {
+        settlingStartedAtRef.current = new Date().toISOString();
+        settlingSamplesRef.current = [];
+        setSettlingSampleCount(0);
+      }
+    } else if (experienceStatus === 'idle') {
+      // A fresh analysis (aiResult cleared) resets the settling phase.
+      settlingStartedAtRef.current = null;
+      settlingSamplesRef.current = [];
+      setSettlingSampleCount(0);
+    }
+  }, [experienceStatus]);
+
+  useEffect(() => {
+    if (experienceStatus !== 'running' || !settlingStartedAtRef.current) return;
+    const startedAt = settlingStartedAtRef.current;
+    const tagged = physiologySamples.filter((sample) => sample.timestamp >= startedAt);
+    settlingSamplesRef.current = tagged;
+    setSettlingSampleCount(tagged.length);
+  }, [experienceStatus, physiologySamples]);
+
   const experienceParams = useMemo<AiOutputParams | null>(() => {
     if (!aiResult) return null;
     const fadeFactor = experienceStatus === 'ended'
@@ -294,7 +392,10 @@ const App: React.FC = () => {
 
   // --- Serial Connection Logic ---
   const applyPhysiologySamples = (samples: PhysiologySample[], immediate = false) => {
-      const recent = samples.slice(-180);
+      // Retain a long rolling buffer so a 3-minute baseline, a variable-length
+      // reflection phase, and a 5-minute settling phase can all be sliced by
+      // timestamp without losing early beats. ~1 beat/second worst case.
+      const recent = samples.slice(-4000);
       physiologySamplesRef.current = recent;
 
       const commitToUi = () => {
@@ -327,6 +428,7 @@ const App: React.FC = () => {
           currentWindowPrepTimerRef.current = null;
       }
       activeWindowRef.current = null;
+      reflectionStartedRef.current = false;
       physiologyBaselineRef.current = [];
       baselineCapturedAtRef.current = null;
       currentWindowSamplesRef.current = [];
@@ -351,6 +453,9 @@ const App: React.FC = () => {
       }
       const startedAt = new Date().toISOString();
       activeWindowRef.current = 'baseline';
+      // Re-taking the baseline invalidates any reflection captured against the
+      // previous baseline, so the continuous reflection can start fresh.
+      reflectionStartedRef.current = false;
       physiologyBaselineRef.current = [];
       baselineCapturedAtRef.current = null;
       currentWindowSamplesRef.current = [];
@@ -369,66 +474,39 @@ const App: React.FC = () => {
         : 'Recording the pre-narrative quiet reference. Sit still and stop speaking or typing; the countdown begins with the first valid beat.');
   };
 
-  const startCurrentPhysiologyWindow = () => {
-      if (physiologyBaselineRef.current.length < MIN_VALID_INTERVALS || !baselineCapturedAtRef.current) {
-          setPhysiologyStatus('error');
-          setPhysiologyError(language === 'zh'
-            ? '请先完成静息基线。'
-            : 'Capture the quiet baseline first.');
-          return;
-      }
-      if (!context.trim()) {
-          setPhysiologyStatus('error');
-          setPhysiologyError(language === 'zh'
-            ? '请先完成情境描述，再开始叙述后的安静状态采集。'
-            : 'Complete the narrative before starting the post-narrative quiet-state window.');
-          return;
-      }
-      if (isVoiceBusy) {
-          setPhysiologyStatus('error');
-          setPhysiologyError(language === 'zh'
-            ? '请等待录音与语音转写完成，再开始安静状态采集。'
-            : 'Wait for recording and transcription to finish before starting the quiet-state window.');
-          return;
-      }
-      activeWindowRef.current = 'current';
+  // 困境二 / P0 reflection start: fired (once) when the user first interacts with
+  // any narrative box. The 3-minute baseline must already be captured. There is
+  // no manual start/stop and no 5-second prep — reflection physiology is captured
+  // continuously (by timestamp slice) for the whole duration of narration.
+  const beginReflectionCapture = () => {
+      if (inputMode !== 'hrv_context') return;
+      if (reflectionStartedRef.current) return;
+      if (baselinePhase !== 'ready' || !baselineCapturedAtRef.current) return;
+      const startedAt = new Date().toISOString();
+      reflectionStartedRef.current = true;
       currentWindowSamplesRef.current = [];
-      currentWindowStartedAtRef.current = null;
+      currentWindowStartedAtRef.current = startedAt;
       setCurrentWindowSamples([]);
-      setCurrentWindowStartedAt(null);
-      setCurrentWindowPrepRemaining(PHYSIOLOGY_PREP_SECONDS);
-      setCurrentWindowPhase('preparing');
-      setPhysiologyStatus('loading');
+      setCurrentWindowStartedAt(startedAt);
+      setCurrentWindowPhase('collecting');
+      setPhysiologyStatus('ready');
       setPhysiologyError(language === 'zh'
-        ? '准备开始：请停止说话和打字，坐稳并保持手指位置；5 秒后自动开始 60 秒采集。'
-        : 'Get ready: stop speaking and typing, sit still, and keep finger placement steady. The 60-second window starts automatically in 5 seconds.');
+        ? '正在随叙述连续采集反思阶段生理数据；请自然地讲述，无需停顿。'
+        : 'Reflection-phase physiology is now being captured continuously during narration; narrate naturally, no pause needed.');
   };
 
-  useEffect(() => {
-      if (currentWindowPhase !== 'preparing') return;
-      if (currentWindowPrepRemaining <= 0) {
-          const startedAt = new Date().toISOString();
-          currentWindowSamplesRef.current = [];
-          currentWindowStartedAtRef.current = startedAt;
-          setCurrentWindowSamples([]);
-          setCurrentWindowStartedAt(startedAt);
-          setCurrentWindowPhase('collecting');
-          setPhysiologyStatus('loading');
-          setPhysiologyError(language === 'zh'
-            ? '正在记录叙述与自评后的安静状态：请停止说话和打字，保持姿势、自然呼吸与手指稳定；满 60 秒自动完成。'
-            : 'Recording the quiet state after narrative and self-report. Stop speaking and typing; keep posture, natural breathing, and finger placement stable. It completes automatically at 60 seconds.');
-          return;
-      }
-      currentWindowPrepTimerRef.current = setTimeout(() => {
-          setCurrentWindowPrepRemaining((previous) => Math.max(0, previous - 1));
-      }, 1000);
-      return () => {
-          if (currentWindowPrepTimerRef.current) {
-              clearTimeout(currentWindowPrepTimerRef.current);
-              currentWindowPrepTimerRef.current = null;
-          }
-      };
-  }, [currentWindowPhase, currentWindowPrepRemaining, language]);
+  // Reflection end: freeze the continuously-captured reflection samples at the
+  // moment analysis is triggered. Reads the full sample buffer (ref) so the
+  // freeze is synchronous and does not depend on async React state.
+  const finalizeReflectionCapture = () => {
+      const startedAt = currentWindowStartedAtRef.current;
+      if (!startedAt) return;
+      const captured = physiologySamplesRef.current.filter((sample) => sample.timestamp >= startedAt);
+      currentWindowSamplesRef.current = captured;
+      activeWindowRef.current = null;
+      setCurrentWindowSamples(captured);
+      setCurrentWindowPhase('ready');
+  };
 
   const cancelActivePhysiologyWindow = () => {
       if (activeWindowRef.current === 'baseline') {
@@ -463,13 +541,18 @@ const App: React.FC = () => {
       : [],
     [currentWindowStartedAt, physiologySamples],
   );
-  const baselineProgressSeconds = Math.min(PHYSIOLOGY_WINDOW_SECONDS, getWindowDurationSeconds(baselineLiveSamples));
-  const currentProgressSeconds = Math.min(PHYSIOLOGY_WINDOW_SECONDS, getWindowDurationSeconds(currentLiveSamples));
+  const baselineProgressSeconds = Math.min(PHYSIOLOGY_BASELINE_SECONDS, getWindowDurationSeconds(baselineLiveSamples));
+  // Reflection is continuous (no fixed 60 s cap); the duration grows for the
+  // whole narration until analysis freezes it. A soft warning fires below the
+  // REFLECTION_MIN_WARN_SECONDS threshold but never hard-blocks.
+  const reflectionDurationSeconds = getWindowDurationSeconds(currentLiveSamples);
 
   useEffect(() => {
       if (baselinePhase !== 'collecting') return;
-      if (baselineProgressSeconds < PHYSIOLOGY_WINDOW_SECONDS || baselineLiveSamples.length < MIN_VALID_INTERVALS) return;
-      const completed = takeRecentIbiWindow(baselineLiveSamples, PHYSIOLOGY_WINDOW_SECONDS);
+      if (baselineProgressSeconds < PHYSIOLOGY_BASELINE_SECONDS || baselineLiveSamples.length < MIN_VALID_INTERVALS) return;
+      // Keep the full 3-minute baseline so the engine can build several sliding
+      // 60 s windows for the within-subject SD estimate.
+      const completed = takeRecentIbiWindow(baselineLiveSamples, PHYSIOLOGY_BASELINE_SECONDS);
       const capturedAt = completed[completed.length - 1]?.timestamp || new Date().toISOString();
       physiologyBaselineRef.current = completed;
       baselineCapturedAtRef.current = capturedAt;
@@ -483,19 +566,9 @@ const App: React.FC = () => {
         : 'Pre-narrative quiet reference complete. Describe the event now, then start the second quiet window.');
   }, [baselineLiveSamples, baselinePhase, baselineProgressSeconds, language]);
 
-  useEffect(() => {
-      if (currentWindowPhase !== 'collecting') return;
-      if (currentProgressSeconds < PHYSIOLOGY_WINDOW_SECONDS || currentLiveSamples.length < MIN_VALID_INTERVALS) return;
-      const completed = takeRecentIbiWindow(currentLiveSamples, PHYSIOLOGY_WINDOW_SECONDS);
-      currentWindowSamplesRef.current = completed;
-      activeWindowRef.current = null;
-      setCurrentWindowSamples(completed);
-      setCurrentWindowPhase('ready');
-      setPhysiologyStatus('ready');
-      setPhysiologyError(language === 'zh'
-        ? '叙述后安静状态窗口已完成，可以生成环境氛围。'
-        : 'Post-narrative quiet-state window complete. The ambience can now be generated.');
-  }, [currentLiveSamples, currentProgressSeconds, currentWindowPhase, language]);
+  // Reflection is captured continuously during narration (see
+  // beginReflectionCapture / finalizeReflectionCapture); there is no automatic
+  // 60 s completion. The live reflection samples are derived by currentLiveSamples.
 
   const handleSerialTelemetryLine = (line: string) => {
       const trimmed = line.trim();
@@ -994,25 +1067,36 @@ const App: React.FC = () => {
       const capturedAt = baselineCapturedAtRef.current;
       if (baseline.length < MIN_VALID_INTERVALS || !capturedAt || baselinePhase !== 'ready') {
         throw new Error(language === 'zh'
-          ? '请先完成 60 秒“叙述前安静参考”，再描述事件并采集叙述后窗口。'
-          : 'Complete the 60-second pre-narrative quiet reference before describing the event and collecting the post-narrative window.');
+          ? '请先完成 180 秒（3 分钟）“叙述前安静参考”，再描述事件并采集叙述后窗口。'
+          : 'Complete the 180-second (3-minute) pre-narrative quiet reference before describing the event and collecting the post-narrative window.');
       }
 
       const windowStartedAt = currentWindowStartedAtRef.current;
       if (!windowStartedAt) {
         throw new Error(language === 'zh'
-          ? '填写叙述后，请点击“开始安静比较窗口”，并在停止说话和打字后采集新的心搏。'
-          : 'After entering the narrative, click “Start quiet comparison window” and collect new beats without speaking or typing.');
+          ? '请先完成叙述前安静参考，然后开始在引导框中叙述，反思阶段生理数据会在叙述期间自动采集。'
+          : 'Complete the pre-narrative reference, then start narrating in the guided boxes; reflection physiology is captured automatically while you narrate.');
       }
 
+      // Reflection is captured continuously and frozen by finalizeReflectionCapture
+      // (which writes this ref synchronously before loadPhysiology runs), so the
+      // check is ref-based only and does not read the async currentWindowPhase.
       const current = currentWindowSamplesRef.current;
-      if (current.length < MIN_VALID_INTERVALS || currentWindowPhase !== 'ready') {
+      if (current.length < MIN_VALID_INTERVALS) {
         throw new Error(language === 'zh'
-          ? '请完成 60 秒“叙述后安静状态”窗口。采集时停止说话和打字。'
-          : 'Complete the 60-second post-narrative quiet-state window without speaking or typing.');
+          ? `反思阶段的有效心搏不足（需至少 ${MIN_VALID_INTERVALS} 个间期）。请在叙述上多停留一会儿再生成。`
+          : `Not enough valid reflection beats (at least ${MIN_VALID_INTERVALS} intervals required). Spend a little longer narrating before generating.`);
       }
 
       setPhysiologyStatus('ready');
+      // Three tagged phases (困境一 / P0). Settling is optional and only included
+      // once the multi-sensory experience has produced enough beats; the first
+      // analysis (before the experience) omits it, a post-experience regeneration
+      // includes it so the engine can compute the settling-vs-reflection recovery
+      // contrast. Legacy baselineSamples/samples are kept for backward compat.
+      const settling = settlingSamplesRef.current;
+      const settlingReady = settling.length >= MIN_VALID_INTERVALS && settlingStartedAtRef.current;
+      const reflectionEndedAt = current[current.length - 1]?.timestamp || new Date().toISOString();
       return {
         source: 'AuraFlowDevice',
         measurementKind: 'PPG_PRV',
@@ -1020,6 +1104,26 @@ const App: React.FC = () => {
         currentWindowStartedAt: windowStartedAt,
         baselineSamples: baseline,
         samples: current,
+        ...(settlingReady ? { settlingSamples: settling } : {}),
+        phases: {
+          baseline: {
+            startedAt: baselineWindowStartedAt || baseline[0]?.timestamp || capturedAt,
+            endedAt: capturedAt,
+            samples: baseline,
+          },
+          reflection: {
+            startedAt: windowStartedAt,
+            endedAt: reflectionEndedAt,
+            samples: current,
+          },
+          settling: settlingReady
+            ? {
+              startedAt: settlingStartedAtRef.current as string,
+              endedAt: settling[settling.length - 1]?.timestamp || new Date().toISOString(),
+              samples: settling,
+            }
+            : null,
+        },
       };
     } catch (loadError: any) {
       const message = loadError?.message || '生理数据读取失败。';
@@ -1054,6 +1158,7 @@ const App: React.FC = () => {
                 samples: physiologySamplesRef.current,
               } : null,
               context,
+              narrative,
               selfReport: selfReportEnabled ? selfReportValues : null,
             },
             initialPreferences: JSON.parse(JSON.stringify(preferences)),
@@ -1062,12 +1167,15 @@ const App: React.FC = () => {
     }
 
     try {
-      if (!context.trim()) {
-        throw new Error(language === 'zh' ? '请先描述压力事件和你的感受。' : 'Please describe the stressful event and how you felt.');
+      if (!narrativeHasContent(narrative)) {
+        throw new Error(language === 'zh' ? '请先在引导框中描述压力事件和你的感受。' : 'Please describe the stressful event and how you felt in the guided boxes.');
       }
 
       let physiology: PhysiologyInput | null = null;
       if (inputMode === 'hrv_context') {
+        // Reflection end: freeze the continuously-captured narration physiology
+        // before packaging the phases.
+        finalizeReflectionCapture();
         physiology = await loadPhysiology();
         if (sessionLogRef.current) {
           sessionLogRef.current.inputs.physiology = physiology;
@@ -1086,6 +1194,7 @@ const App: React.FC = () => {
       const response = await analyzeStressData(
           inputMode,
           physiology,
+          narrative,
           context,
           selfReportEnabled ? {
             ...selfReportValues,
@@ -1147,9 +1256,17 @@ const App: React.FC = () => {
     }
   };
 
-  const physiologyReadyForAnalysis = baselinePhase === 'ready' && currentWindowPhase === 'ready';
+  // Reflection is captured continuously: it is "ready" once the baseline is done,
+  // narration has begun (window started), and enough valid beats have accrued.
+  const reflectionActive = baselinePhase === 'ready' && currentWindowStartedAt !== null;
+  const physiologyReadyForAnalysis = reflectionActive && currentLiveSamples.length >= MIN_VALID_INTERVALS;
+  // Soft, non-blocking warning when the reflection window is shorter than the
+  // recommended minimum (REFLECTION_MIN_WARN_SECONDS). Never gates the button.
+  const reflectionTooShort = physiologyReadyForAnalysis && reflectionDurationSeconds < REFLECTION_MIN_WARN_SECONDS;
   const canAnalyze = !isLoading && (inputMode === 'context_only' || physiologyReadyForAnalysis);
-  const isPhysiologyInteractionLocked = baselinePhase === 'collecting' || currentWindowPhase === 'preparing' || currentWindowPhase === 'collecting';
+  // Only the 3-minute quiet baseline locks narrative input; during reflection the
+  // user must be able to type/speak freely (that IS the narration phase).
+  const isPhysiologyInteractionLocked = baselinePhase === 'collecting';
   const handleAnalyze = () => performAnalysis(false);
   const handleRegenerate = () => performAnalysis(true);
   const handleInputModeChange = (mode: InputMode) => {
@@ -1217,7 +1334,7 @@ const App: React.FC = () => {
       clearPhysiologyBaseline();
       setPhysiologyStatus('idle');
       setPhysiologyError(null);
-      setContext(DEFAULT_CONTEXT);
+      setNarrative(DEFAULT_NARRATIVE);
       setSelfReportEnabled(false);
       setSelfReportValues({ valence: 4, arousal: 4 });
       setAiResult(null);
@@ -1297,6 +1414,9 @@ const App: React.FC = () => {
         baselineSamples: physiologyBaseline,
         samples: physiologySamplesRef.current,
       } : null,
+      // Structured guided-reflection narrative plus the combined labeled string
+      // for backward compatibility with older importers.
+      narrative,
       context: context,
       selfReport: selfReportEnabled ? selfReportValues : null,
       preferences: preferences,
@@ -1320,7 +1440,13 @@ const App: React.FC = () => {
         clearPhysiologyBaseline();
         setPhysiologyStatus('idle');
         setPhysiologyError(null);
-        if (json.context !== undefined) setContext(json.context);
+        // Prefer the structured narrative; fall back to an old flat context
+        // string (loaded into box 1) so old configs restore without crashing.
+        if (json.narrative && typeof json.narrative === 'object') {
+          setNarrative(restoreNarrative(json.narrative));
+        } else if (typeof json.context === 'string') {
+          setNarrative(restoreNarrative(json.context));
+        }
         if (json.selfReport && Number.isInteger(json.selfReport.valence) && Number.isInteger(json.selfReport.arousal)) {
           setSelfReportEnabled(true);
           setSelfReportValues({
@@ -1375,7 +1501,11 @@ const App: React.FC = () => {
                   clearPhysiologyBaseline();
                   setPhysiologyStatus('idle');
                   setPhysiologyError(null);
-                  if (lastAnalysis.inputs?.context) setContext(lastAnalysis.inputs.context);
+                  if (lastAnalysis.inputs?.narrative && typeof lastAnalysis.inputs.narrative === 'object') {
+                    setNarrative(restoreNarrative(lastAnalysis.inputs.narrative));
+                  } else if (typeof lastAnalysis.inputs?.context === 'string') {
+                    setNarrative(restoreNarrative(lastAnalysis.inputs.context));
+                  }
                   if (restoredMode === 'context_only') {
                   }
                   if (lastAnalysis.preferencesSnapshot) setPreferences(normalizePreferences(lastAnalysis.preferencesSnapshot));
@@ -1692,12 +1822,12 @@ const App: React.FC = () => {
                               {baselinePhase === 'ready'
                                 ? `${language === 'zh' ? '已完成' : 'Complete'} · ${physiologyBaseline.length} ${language === 'zh' ? '个有效间期' : 'valid intervals'}`
                                 : baselinePhase === 'collecting'
-                                  ? `${Math.ceil(PHYSIOLOGY_WINDOW_SECONDS - baselineProgressSeconds)} ${language === 'zh' ? '秒后自动完成' : 'seconds remaining'} · ${baselineLiveSamples.length} ${language === 'zh' ? '个有效间期' : 'valid intervals'}`
-                                  : (language === 'zh' ? '在叙述前开始；不要说话或打字。目标 60 秒，倒计时从首个有效心搏开始。' : 'Start before narrating; do not speak or type. Target: 60 seconds, counted from the first valid beat.')}
+                                  ? `${Math.ceil(PHYSIOLOGY_BASELINE_SECONDS - baselineProgressSeconds)} ${language === 'zh' ? '秒后自动完成' : 'seconds remaining'} · ${baselineLiveSamples.length} ${language === 'zh' ? '个有效间期' : 'valid intervals'}`
+                                  : (language === 'zh' ? '在叙述前开始；不要说话或打字。目标 180 秒（3 分钟），倒计时从首个有效心搏开始。' : 'Start before narrating; do not speak or type. Target: 180 seconds (3 minutes), counted from the first valid beat.')}
                             </div>
                             {baselinePhase === 'collecting' && (
                               <>
-                                <div className="mt-2 h-2 overflow-hidden rounded-full bg-white"><div className="h-full bg-indigo-500 transition-all" style={{ width: `${(baselineProgressSeconds / PHYSIOLOGY_WINDOW_SECONDS) * 100}%` }} /></div>
+                                <div className="mt-2 h-2 overflow-hidden rounded-full bg-white"><div className="h-full bg-indigo-500 transition-all" style={{ width: `${(baselineProgressSeconds / PHYSIOLOGY_BASELINE_SECONDS) * 100}%` }} /></div>
                                 <div className="mt-1 text-[10px] font-semibold text-stone-500">{language === 'zh' ? '信号' : 'Signal'}: {getSignalQuality(baselineLiveSamples) === 'stable' ? (language === 'zh' ? '稳定' : 'stable') : getSignalQuality(baselineLiveSamples) === 'check' ? (language === 'zh' ? '波动较大，请检查手指' : 'check finger placement') : (language === 'zh' ? '等待有效心搏' : 'waiting for valid beats')}</div>
                               </>
                             )}
@@ -1705,7 +1835,7 @@ const App: React.FC = () => {
                           {baselinePhase === 'collecting' ? (
                             <button type="button" onClick={cancelActivePhysiologyWindow} className="shrink-0 rounded-full border border-stone-300 bg-white px-3 py-2 text-xs font-bold text-stone-600">{language === 'zh' ? '取消' : 'Cancel'}</button>
                           ) : (
-                            <button type="button" onClick={capturePhysiologyBaseline} disabled={!serialPort || currentWindowPhase === 'preparing' || currentWindowPhase === 'collecting'} className="shrink-0 rounded-full bg-indigo-600 px-3 py-2 text-xs font-bold text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-stone-300">{baselinePhase === 'ready' ? (language === 'zh' ? '重新采集' : 'Restart') : (language === 'zh' ? '开始 60 秒' : 'Start 60 s')}</button>
+                            <button type="button" onClick={capturePhysiologyBaseline} disabled={!serialPort || currentWindowPhase === 'preparing' || currentWindowPhase === 'collecting'} className="shrink-0 rounded-full bg-indigo-600 px-3 py-2 text-xs font-bold text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-stone-300">{baselinePhase === 'ready' ? (language === 'zh' ? '重新采集' : 'Restart') : (language === 'zh' ? '开始 180 秒' : 'Start 180 s')}</button>
                           )}
                         </div>
                       </div>
@@ -1718,22 +1848,40 @@ const App: React.FC = () => {
                   </div>
                 )}
 
+                {/* 困境二: guided reflection scaffold — four parallel titled boxes
+                    (+ optional retell), each with its own guiding prompt and mic. */}
                 <div>
-                  <label className="block text-sm font-bold text-stone-500 uppercase tracking-wide mb-2.5">{inputMode === 'hrv_context' ? `2. ${txt.contextLabel}` : txt.contextLabel}</label>
-                  <div className="relative">
-                    <textarea
-                        className="w-full h-32 bg-white/60 border border-stone-200/80 rounded-2xl p-4 text-base text-stone-700 focus:ring-4 focus:ring-rose-100 focus:border-rose-300 focus:outline-none resize-none shadow-sm transition-all leading-relaxed disabled:cursor-not-allowed disabled:bg-stone-100 disabled:text-stone-400"
-                        value={context}
-                        onChange={(e) => setContext(e.target.value)}
-                        placeholder={txt.contextPlaceholder}
-                        disabled={isPhysiologyInteractionLocked}
-                    />
-                    {!isPhysiologyInteractionLocked && <VoiceInput
-                        language={language}
-                        onBusyChange={setIsVoiceBusy}
-                        onTextGenerated={(text) => setContext(prev => prev ? `${prev} ${text}` : text)}
-                        guideText={inputMode === 'context_only' ? txt.voiceGuideContextOnly : txt.voiceGuideContext}
-                    />}
+                  <label className="block text-sm font-bold text-stone-500 uppercase tracking-wide mb-1">{inputMode === 'hrv_context' ? `2. ${txt.narrativeSectionTitle}` : txt.narrativeSectionTitle}</label>
+                  <p className="mb-3 text-xs leading-relaxed text-stone-400">{txt.narrativeSectionHint}</p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {([
+                      ['situate', txt.narrativeSituateTitle, txt.narrativeSituatePrompt],
+                      ['naming', txt.narrativeNamingTitle, txt.narrativeNamingPrompt],
+                      ['reframe', txt.narrativeReframeTitle, txt.narrativeReframePrompt],
+                      ['meaning', txt.narrativeMeaningTitle, txt.narrativeMeaningPrompt],
+                      ['retell', txt.narrativeRetellTitle, txt.narrativeRetellPrompt],
+                    ] as const).map(([field, title, prompt]) => (
+                      <div key={field} className={`rounded-2xl border border-stone-200/80 bg-white/40 p-3 shadow-sm ${field === 'retell' ? 'md:col-span-2' : ''}`}>
+                        <div className="text-sm font-bold text-stone-600">{title}</div>
+                        <p className="mt-1 mb-2 text-[11px] leading-relaxed text-stone-400">{prompt}</p>
+                        <div className="relative">
+                          <textarea
+                              className="w-full h-28 bg-white/70 border border-stone-200/80 rounded-xl p-3 pr-14 text-sm text-stone-700 focus:ring-4 focus:ring-rose-100 focus:border-rose-300 focus:outline-none resize-none shadow-sm transition-all leading-relaxed disabled:cursor-not-allowed disabled:bg-stone-100 disabled:text-stone-400"
+                              value={narrative[field] || ''}
+                              onFocus={beginReflectionCapture}
+                              onChange={(e) => { beginReflectionCapture(); setNarrative((prev) => ({ ...prev, [field]: e.target.value })); }}
+                              placeholder={prompt}
+                              disabled={isPhysiologyInteractionLocked}
+                          />
+                          {!isPhysiologyInteractionLocked && <VoiceInput
+                              language={language}
+                              onBusyChange={setIsVoiceBusy}
+                              onTextGenerated={(text) => { beginReflectionCapture(); setNarrative((prev) => ({ ...prev, [field]: prev[field] ? `${prev[field]} ${text}` : text })); }}
+                              guideText={prompt}
+                          />}
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
 
@@ -1786,47 +1934,30 @@ const App: React.FC = () => {
                   )}
                 </div>
 
+                {/* 困境二 / P0: reflection physiology is captured continuously during
+                    narration. No manual start/stop, no 5 s prep — the boundaries come
+                    from narrative interaction (start) and Generate (end). */}
                 {inputMode === 'hrv_context' && (
                   <div className="rounded-2xl border border-teal-100 bg-teal-50/60 p-4 shadow-sm">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className="text-sm font-bold text-teal-700">3. {language === 'zh' ? '叙述与自评后的安静状态' : 'Quiet state after narrative and self-report'}</div>
-                        <div className="mt-1 text-xs leading-relaxed text-stone-500">
-                          {currentWindowPhase === 'ready'
-                            ? `${language === 'zh' ? '已完成' : 'Complete'} · ${currentWindowSamples.length} ${language === 'zh' ? '个有效间期' : 'valid intervals'}`
-                            : currentWindowPhase === 'preparing'
-                              ? (language === 'zh' ? `${currentWindowPrepRemaining} 秒后自动开始；请停止说话和打字并保持坐姿。` : `Starts automatically in ${currentWindowPrepRemaining} seconds; stop speaking and typing and keep your posture steady.`)
-                              : currentWindowPhase === 'collecting'
-                                ? `${Math.ceil(PHYSIOLOGY_WINDOW_SECONDS - currentProgressSeconds)} ${language === 'zh' ? '秒后自动完成' : 'seconds remaining'} · ${currentLiveSamples.length} ${language === 'zh' ? '个有效间期' : 'valid intervals'}`
-                                : (language === 'zh' ? '完成文字/语音叙述与可选自评后开始，然后安静坐着 60 秒。这里测量的是叙述后的当下状态，不是事件发生时的状态。' : 'Start after the narrative and optional self-report, then sit quietly for 60 seconds. This measures your current post-narrative state, not the original event.')}
-                        </div>
-                        {currentWindowPhase === 'preparing' && (
-                          <div className="mt-3 flex items-center gap-3 rounded-xl bg-white/80 px-3 py-2">
-                            <span className="flex h-9 w-9 items-center justify-center rounded-full bg-teal-600 text-lg font-bold text-white">{currentWindowPrepRemaining}</span>
-                            <span className="text-xs font-semibold text-teal-800">{language === 'zh' ? '放下手，保持自然呼吸，采集将自动开始。' : 'Rest your hands and breathe naturally; recording will start automatically.'}</span>
-                          </div>
-                        )}
-                        {currentWindowPhase === 'collecting' && (
-                          <>
-                            <div className="mt-3 h-2 overflow-hidden rounded-full bg-white"><div className="h-full bg-teal-500 transition-all" style={{ width: `${(currentProgressSeconds / PHYSIOLOGY_WINDOW_SECONDS) * 100}%` }} /></div>
-                            <div className="mt-1 text-[10px] font-semibold text-stone-500">{language === 'zh' ? '信号' : 'Signal'}: {getSignalQuality(currentLiveSamples) === 'stable' ? (language === 'zh' ? '稳定' : 'stable') : getSignalQuality(currentLiveSamples) === 'check' ? (language === 'zh' ? '波动较大，请检查手指' : 'check finger placement') : (language === 'zh' ? '等待有效心搏；计时从首个有效心搏开始' : 'waiting for a valid beat; timing starts with the first valid beat')}</div>
-                          </>
-                        )}
-                      </div>
-                      {currentWindowPhase === 'preparing' || currentWindowPhase === 'collecting' ? (
-                        <button type="button" onClick={cancelActivePhysiologyWindow} className="shrink-0 rounded-full border border-stone-300 bg-white px-3 py-2 text-xs font-bold text-stone-600">{language === 'zh' ? '取消' : 'Cancel'}</button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={startCurrentPhysiologyWindow}
-                          disabled={baselinePhase !== 'ready' || !context.trim() || isVoiceBusy}
-                          className="shrink-0 rounded-full bg-teal-600 px-3 py-2 text-xs font-bold text-white transition-colors hover:bg-teal-700 disabled:cursor-not-allowed disabled:bg-stone-300"
-                          title={baselinePhase !== 'ready' ? (language === 'zh' ? '请先完成叙述前安静参考' : 'Complete the pre-narrative reference first') : !context.trim() ? (language === 'zh' ? '请先填写情境描述' : 'Enter the narrative first') : undefined}
-                        >
-                          {currentWindowPhase === 'ready' ? (language === 'zh' ? '重新采集' : 'Restart') : (language === 'zh' ? '准备并开始' : 'Prepare & start')}
-                        </button>
-                      )}
+                    <div className="text-sm font-bold text-teal-700">{txt.reflectionCaptureTitle}</div>
+                    <div className="mt-1 text-xs leading-relaxed text-stone-500">
+                      {baselinePhase !== 'ready'
+                        ? txt.reflectionCaptureWaitingBaseline
+                        : !reflectionActive
+                          ? txt.reflectionCaptureIdle
+                          : `${txt.reflectionCaptureActive} · ${currentLiveSamples.length} ${language === 'zh' ? '个有效间期' : 'valid intervals'} · ${Math.round(reflectionDurationSeconds)}s`}
                     </div>
+                    {reflectionActive && (
+                      <>
+                        <div className="mt-3 h-2 overflow-hidden rounded-full bg-white">
+                          <div className="h-full bg-teal-500 transition-all" style={{ width: `${Math.min(100, (reflectionDurationSeconds / REFLECTION_MIN_WARN_SECONDS) * 100)}%` }} />
+                        </div>
+                        <div className="mt-1 text-[10px] font-semibold text-stone-500">{language === 'zh' ? '信号' : 'Signal'}: {getSignalQuality(currentLiveSamples) === 'stable' ? (language === 'zh' ? '稳定' : 'stable') : getSignalQuality(currentLiveSamples) === 'check' ? (language === 'zh' ? '波动较大，请检查手指' : 'check finger placement') : (language === 'zh' ? '等待有效心搏' : 'waiting for valid beats')}</div>
+                        {reflectionTooShort && (
+                          <div className="mt-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-semibold leading-relaxed text-amber-700">{txt.reflectionCaptureShortWarn}</div>
+                        )}
+                      </>
+                    )}
                   </div>
                 )}
 
@@ -1954,8 +2085,8 @@ const App: React.FC = () => {
                 {inputMode === 'hrv_context' && !physiologyReadyForAnalysis && !error && (
                   <p className="text-center text-xs leading-relaxed text-stone-500">
                     {language === 'zh'
-                      ? `生成前还需完成：${baselinePhase === 'ready' ? '✓ 叙述前安静参考' : '叙述前安静参考'}；${currentWindowPhase === 'ready' ? '✓ 叙述后安静状态' : '叙述后安静状态'}。`
-                      : `Before generating: ${baselinePhase === 'ready' ? '✓ pre-narrative reference' : 'pre-narrative reference'}; ${currentWindowPhase === 'ready' ? '✓ post-narrative state' : 'post-narrative state'}.`}
+                      ? `生成前还需完成：${baselinePhase === 'ready' ? '✓ 叙述前安静参考' : '叙述前安静参考'}；${reflectionActive ? '✓ 反思阶段采集中' : '开始叙述以启动反思采集'}。`
+                      : `Before generating: ${baselinePhase === 'ready' ? '✓ pre-narrative reference' : 'pre-narrative reference'}; ${reflectionActive ? '✓ reflection capturing' : 'start narrating to begin reflection capture'}.`}
                   </p>
                 )}
                 {error && <p className="text-rose-500 text-sm text-center mt-2 bg-rose-50 py-3 rounded-xl border border-rose-100 font-medium">{error}</p>}
