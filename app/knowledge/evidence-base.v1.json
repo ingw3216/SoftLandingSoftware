@@ -121,6 +121,141 @@
       "minimal": ["soft_bell.mp3", "singing_bowl.mp3", "forest_ambient.mp3"],
       "none": []
     },
+    "soundscape": {
+      "note": "R2 retrieval layer. The LLM classifies the wish's soundscape into exactly one of the 12 closed-list categories (grounded by a verbatim span); code then deterministically retrieves the best LOCAL track. A category with no available local track is a coverage GAP: it is flagged needs_generation (to be filled OFFLINE by scripts/seed_soundscapes.py with Stable Audio Open) and, so playback still works now, falls back to the nearest available track by tag overlap. Runtime generation is OFF; needs_generation is only a flag + coverage log.",
+      "default_category": "neutral_bed",
+      "default_track_priority": ["forest_ambient.mp3", "ocean_waves.mp3", "tide.mp3", "waterfall.mp3", "fireplace.mp3"],
+      "preset_default_category": {
+        "warm_dim_cocoon": "fireplace",
+        "cool_calm_water": "ocean_waves",
+        "open_bright_meadow": "forest_birds",
+        "soft_neutral_default": "neutral_bed"
+      },
+      "exclude_patterns": ["drum", "tribal", "piano", "monkey", "alarm", "cow"],
+      "sound_library": {
+        "321174_Ambience__Rain__Moderate__C_wav.wav": { "environment": "rain", "elements": ["rain", "patter"] },
+        "321174_Ambience__Rain__Moderate__C_wav.mp3": { "environment": "rain", "elements": ["rain", "patter"] },
+        "ocean_waves.mp3": { "environment": "water", "elements": ["waves", "surf"] },
+        "tide.mp3": { "environment": "water", "elements": ["waves", "surf", "tide"] },
+        "waterfall.mp3": { "environment": "water", "elements": ["cascade", "spray"] },
+        "forest_ambient.mp3": { "environment": "forest", "elements": ["birdsong", "leaves", "breeze"] },
+        "fireplace.mp3": { "environment": "hearth", "elements": ["crackle", "ember"] },
+        "singing_bowl.mp3": { "environment": "tonal", "elements": ["bowl", "drone"] },
+        "soft_bell.mp3": { "environment": "tonal", "elements": ["bell", "chime"] },
+        "light_string.mp3": { "environment": "tonal", "elements": ["strings"] },
+        "tribal-drum-beat.mp3": { "environment": "percussion", "elements": ["drums", "beat"], "exclude_from_recovery": true }
+      },
+      "categories": [
+        {
+          "id": "rain_window",
+          "label_zh": "雨落窗棂",
+          "label_en": "rain on the window",
+          "tags": { "environment": "rain", "elements": ["rain", "patter"], "energy": "low" },
+          "preset_affinity": "warm_dim_cocoon",
+          "gen_prompt": "gentle steady rain on a window and roof, soft patter, no thunder, calm, seamless loopable ambience",
+          "local_tracks": ["321174_Ambience__Rain__Moderate__C_wav.wav", "321174_Ambience__Rain__Moderate__C_wav.mp3"]
+        },
+        {
+          "id": "ocean_waves",
+          "label_zh": "海浪",
+          "label_en": "ocean waves",
+          "tags": { "environment": "water", "elements": ["waves", "surf"], "energy": "low" },
+          "preset_affinity": "cool_calm_water",
+          "gen_prompt": "calm ocean waves washing on a beach, rhythmic gentle surf, distant sea, seamless loop",
+          "local_tracks": ["ocean_waves.mp3", "tide.mp3"]
+        },
+        {
+          "id": "forest_birds",
+          "label_zh": "林间鸟鸣",
+          "label_en": "forest birdsong",
+          "tags": { "environment": "forest", "elements": ["birdsong", "leaves", "breeze"], "energy": "low" },
+          "preset_affinity": "open_bright_meadow",
+          "gen_prompt": "peaceful forest at dawn, gentle melodic songbirds, light rustling leaves and breeze, no harsh or alarm calls, loop",
+          "local_tracks": ["forest_ambient.mp3"]
+        },
+        {
+          "id": "stream",
+          "label_zh": "溪流",
+          "label_en": "babbling stream",
+          "tags": { "environment": "water", "elements": ["stream", "trickle"], "energy": "low" },
+          "preset_affinity": "cool_calm_water",
+          "gen_prompt": "gentle babbling brook, water flowing over rocks, soft trickle, loop",
+          "local_tracks": []
+        },
+        {
+          "id": "meadow",
+          "label_zh": "草甸微风",
+          "label_en": "open meadow",
+          "tags": { "environment": "meadow", "elements": ["breeze", "grass", "distant-birds"], "energy": "low" },
+          "preset_affinity": "open_bright_meadow",
+          "gen_prompt": "open grassy meadow, soft breeze through grass, scattered distant birds and insects, spacious, loop",
+          "local_tracks": []
+        },
+        {
+          "id": "fireplace",
+          "label_zh": "炉火",
+          "label_en": "fireplace",
+          "tags": { "environment": "hearth", "elements": ["crackle", "ember"], "energy": "low" },
+          "preset_affinity": "warm_dim_cocoon",
+          "gen_prompt": "cozy fireplace, gentle wood crackling and ember pops, warm, loop",
+          "local_tracks": ["fireplace.mp3"]
+        },
+        {
+          "id": "summer_night",
+          "label_zh": "夏夜虫鸣",
+          "label_en": "summer night",
+          "tags": { "environment": "night", "elements": ["crickets", "breeze"], "energy": "low" },
+          "preset_affinity": "warm_dim_cocoon",
+          "gen_prompt": "calm summer night, crickets and a faint distant owl, gentle night breeze, loop",
+          "local_tracks": []
+        },
+        {
+          "id": "distant_thunder",
+          "label_zh": "远方轻雷",
+          "label_en": "distant thunder",
+          "tags": { "environment": "rain", "elements": ["rain", "distant-thunder"], "energy": "low" },
+          "preset_affinity": "warm_dim_cocoon",
+          "gen_prompt": "gentle rain with soft distant rolling thunder, sheltered indoors, non-startling, loop",
+          "local_tracks": []
+        },
+        {
+          "id": "garden",
+          "label_zh": "庭院",
+          "label_en": "quiet garden",
+          "tags": { "environment": "garden", "elements": ["songbirds", "insects", "fountain"], "energy": "low" },
+          "preset_affinity": "open_bright_meadow",
+          "gen_prompt": "quiet garden, songbirds, gentle insects, soft leaves, light fountain trickle, loop",
+          "local_tracks": []
+        },
+        {
+          "id": "breeze_trees",
+          "label_zh": "林梢微风",
+          "label_en": "breeze through trees",
+          "tags": { "environment": "wind", "elements": ["wind", "leaves"], "energy": "low" },
+          "preset_affinity": "soft_neutral_default",
+          "gen_prompt": "gentle wind through trees, airy breeze and soft leaf movement, no rain, loop",
+          "local_tracks": []
+        },
+        {
+          "id": "waterfall",
+          "label_zh": "瀑布",
+          "label_en": "waterfall",
+          "tags": { "environment": "water", "elements": ["cascade", "spray"], "energy": "medium" },
+          "preset_affinity": "cool_calm_water",
+          "gen_prompt": "steady gentle waterfall, soft cascade and light spray, calm pool, loop",
+          "local_tracks": ["waterfall.mp3"]
+        },
+        {
+          "id": "neutral_bed",
+          "label_zh": "中性自然底噪",
+          "label_en": "neutral nature bed",
+          "tags": { "environment": "none", "elements": ["soft-nature-noise"], "energy": "low" },
+          "preset_affinity": "soft_neutral_default",
+          "gen_prompt": "soft neutral nature ambience, gentle broadband green-noise wash, unobtrusive, loop",
+          "local_tracks": []
+        }
+      ]
+    },
     "note": "Presets are a small, closed set of evidence-anchored parameter cells. A preset is accepted only when its preset_evidence is a verbatim span in user-authored text; otherwise the default preset is used. Parameter bands are bounded prototype values (axis A) to be preregistered and empirically evaluated; scene_family (axis B) records the environmental-psychology archetype. The cited studies motivate cautious, non-therapeutic design priors, not universal actuator recipes."
   },
   "evidence_catalog": [

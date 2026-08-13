@@ -248,6 +248,62 @@ export interface SensoryPreset {
   rationale_scene: string;
 }
 
+// R2 (retrieval layer): one of the 12 closed-list soundscape category ids, or
+// "unspecified" when no verbatim span supports a category.
+export type SoundSceneId =
+  | 'rain_window'
+  | 'ocean_waves'
+  | 'forest_birds'
+  | 'stream'
+  | 'meadow'
+  | 'fireplace'
+  | 'summer_night'
+  | 'distant_thunder'
+  | 'garden'
+  | 'breeze_trees'
+  | 'waterfall'
+  | 'neutral_bed';
+
+export type SoundSceneClassification = SoundSceneId | 'unspecified';
+
+// One seed soundscape category in the evidence base. local_tracks is empty for
+// coverage gaps (to be filled offline by scripts/seed_soundscapes.py).
+export interface SoundscapeCategory {
+  id: SoundSceneId;
+  label_zh: string;
+  label_en: string;
+  tags: {
+    environment: string;
+    elements: string[];
+    energy: 'low' | 'medium' | 'high';
+  };
+  preset_affinity:
+    | 'warm_dim_cocoon'
+    | 'cool_calm_water'
+    | 'open_bright_meadow'
+    | 'soft_neutral_default';
+  gen_prompt: string;
+  local_tracks: string[];
+}
+
+// Result of the deterministic R2 retrieval attached to the analysis response.
+export type SoundMatchQuality =
+  | 'requested_local'
+  | 'category_local'
+  | 'preset_fallback_local'
+  | 'needs_generation'
+  | 'default';
+
+export interface SoundSelection {
+  categoryId: SoundSceneId | null;
+  track: string | null;
+  matchQuality: SoundMatchQuality;
+  // RUNTIME generation is OFF; needsGeneration is a flag + coverage signal only.
+  needsGeneration: boolean;
+  genPrompt: string | null;
+  evidence: string;
+}
+
 export interface SensoryIntent {
   // Preset-based shape (R1).
   presetId: string;
@@ -255,6 +311,9 @@ export interface SensoryIntent {
   preset: SensoryPreset;
   scene_family: SceneFamily;
   sound_character: SoundCharacter;
+  // R2: closed-list soundscape classification of the wish + verbatim span.
+  sound_scene: SoundSceneClassification;
+  sound_scene_evidence: string;
   requested_color: string | null;
   requested_color_evidence: string;
   requested_track: string;
@@ -291,6 +350,9 @@ export interface AiResponse {
   fusion: EvidenceFusion;
   sensory_intent: SensoryIntent;
   parameters: AiOutputParams;
+  // R2: deterministic soundscape retrieval result (category + match quality +
+  // needs-generation flag). Optional for back-compat with old saved sessions.
+  sound_selection?: SoundSelection;
   explanation: AiExplanation;
   sound_query: SoundQuery | null; // Keywords for finding external sound effects
   input_mode: InputMode;

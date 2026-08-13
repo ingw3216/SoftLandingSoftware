@@ -22,6 +22,21 @@ const PRESETS = evidenceBase.sensory_mapping.presets;
 const PRESET_IDS = Object.keys(PRESETS);
 const DEFAULT_PRESET_ID = evidenceBase.sensory_mapping.default_preset;
 
+// R2 (retrieval layer): a closed set of 12 soundscape categories. The LLM
+// classifies the wish's soundscape into exactly one category id (grounded by a
+// verbatim span); code then deterministically retrieves the best LOCAL track.
+// A category with no available local track is a coverage GAP -> flagged
+// needs_generation (filled OFFLINE by scripts/seed_soundscapes.py) and, so
+// playback still works now, falls back to the nearest available track by tag
+// overlap. Runtime generation stays OFF.
+const SOUNDSCAPE = evidenceBase.sensory_mapping.soundscape;
+const SOUNDSCAPE_CATEGORIES = SOUNDSCAPE.categories;
+const SOUNDSCAPE_BY_ID = Object.fromEntries(
+  SOUNDSCAPE_CATEGORIES.map((category) => [category.id, category]),
+);
+const SOUNDSCAPE_IDS = SOUNDSCAPE_CATEGORIES.map((category) => category.id);
+const SOUNDSCAPE_SCENE_ENUM = [...SOUNDSCAPE_IDS, 'unspecified'];
+
 export const MAPPING_POLICY = {
   version: 'softlanding-evidence-first-v5',
   promptVersion: 'grounded-narrative-intent-v1.0.0',
@@ -102,6 +117,11 @@ const extractionSchema = {
         // numbers are emitted; the preset's cell is copied deterministically.
         preset: { type: Type.STRING, enum: PRESET_IDS },
         preset_evidence: { type: Type.STRING },
+        // R2: closed-list soundscape classification of the wish. One of the 12
+        // category ids or "unspecified"; sound_scene_evidence is the verbatim
+        // span that supports it (grounded in code before it is accepted).
+        sound_scene: { type: Type.STRING, enum: SOUNDSCAPE_SCENE_ENUM },
+        sound_scene_evidence: { type: Type.STRING },
         requested_color: { type: Type.STRING, nullable: true },
         requested_color_evidence: { type: Type.STRING },
         requested_track: { type: Type.STRING },
@@ -121,6 +141,8 @@ const extractionSchema = {
       required: [
         'preset',
         'preset_evidence',
+        'sound_scene',
+        'sound_scene_evidence',
         'requested_color',
         'requested_color_evidence',
         'requested_track',
@@ -227,11 +249,17 @@ const collectUserAuthoredText = (request) => {
   ].filter(Boolean).join('\n');
 };
 
-const evidenceIsGrounded = (evidence, request) => {
+// Verbatim-span grounding against an already-collected user-authored text blob.
+// evidenceIsGrounded wraps this with collectUserAuthoredText so R2's
+// selectSoundscape can reuse the same mechanism from a plain string.
+const textContainsSpan = (evidence, userAuthoredText) => {
   const needle = normalizeSourceText(evidence);
   if (!needle || needle.length < 2) return false;
-  return normalizeSourceText(collectUserAuthoredText(request)).includes(needle);
+  return normalizeSourceText(userAuthoredText).includes(needle);
 };
+
+const evidenceIsGrounded = (evidence, request) =>
+  textContainsSpan(evidence, collectUserAuthoredText(request));
 
 const validateSamples = (samples, fieldName) => {
   if (!Array.isArray(samples) || samples.length < MIN_INTERVALS) {
@@ -890,6 +918,16 @@ const normalizeModelOutput = (rawOutput, request) => {
   const requestedTrack = trackGrounded ? String(rawIntent.requested_track || '').trim() : '';
   if (rawIntent.requested_track && !requestedTrack) warnings.push('ungrounded_track_removed');
 
+  // R2: soundscape category classification. The raw id + verbatim span are
+  // carried through; grounding (and preset-affinity fallback) is applied
+  // deterministically in selectSoundscape. Unknown ids collapse to unspecified.
+  const rawSoundScene = String(rawIntent.sound_scene || '').trim();
+  const soundScene = SOUNDSCAPE_IDS.includes(rawSoundScene) ? rawSoundScene : 'unspecified';
+  const soundSceneEvidence = String(rawIntent.sound_scene_evidence || '').trim();
+  const soundSceneGrounded = soundScene !== 'unspecified'
+    && evidenceIsGrounded(soundSceneEvidence, request);
+  if (soundScene !== 'unspecified' && !soundSceneGrounded) warnings.push('ungrounded_sound_scene_removed');
+
   const avoidEntries = Array.isArray(rawIntent.avoid)
     ? rawIntent.avoid.map((entry) => ({
       value: String(entry?.value || '').trim(),
@@ -920,6 +958,10 @@ const normalizeModelOutput = (rawOutput, request) => {
       // sound stays on the EXISTING sound_character enum (R2 will enrich it); the
       // preset cell supplies the character used by the deterministic allowlist.
       sound_character: presetCell.sound_character,
+      // R2: closed-list soundscape id + verbatim span. Grounding and the
+      // preset-affinity fallback are applied deterministically in selectSoundscape.
+      sound_scene: soundScene,
+      sound_scene_evidence: soundSceneGrounded ? soundSceneEvidence : '',
       requested_color: requestedColor,
       requested_color_evidence: requestedColor ? requestedColorEvidence : '',
       requested_track: requestedTrack,
@@ -976,11 +1018,158 @@ const fuseEvidence = (narrativeState, physiology, inputMode, selfReport = null) 
   };
 };
 
-const findAvailableTrack = (requestedTrack, soundCharacter, library) => {
-  const exact = library.find((track) => track.toLocaleLowerCase() === requestedTrack.toLocaleLowerCase());
-  if (exact) return exact;
-  const priorities = evidenceBase.sensory_mapping.sound_character_priority[soundCharacter] || [];
-  return priorities.find((track) => library.includes(track)) || library[0] || '';
+// R2 retrieval helpers ------------------------------------------------------
+
+// A track is never eligible for default recovery playback when its filename
+// matches a configured exclude pattern (drums/piano/animal-alarm) or its
+// sound_library entry is tagged exclude_from_recovery. Explicit requested_track
+// still wins outright upstream; this only guards category/tag/default picks.
+const isExcludedTrack = (trackName) => {
+  const lower = String(trackName || '').toLocaleLowerCase();
+  const patterns = SOUNDSCAPE.exclude_patterns || [];
+  if (patterns.some((pattern) => lower.includes(String(pattern).toLocaleLowerCase()))) return true;
+  const tags = SOUNDSCAPE.sound_library?.[trackName];
+  return Boolean(tags && tags.exclude_from_recovery);
+};
+
+// A track is avoided when any grounded avoid term appears in its filename or in
+// its sound_library element/environment tags.
+const isAvoidedTrack = (trackName, avoidTerms) => {
+  if (!avoidTerms || avoidTerms.length === 0) return false;
+  const tags = SOUNDSCAPE.sound_library?.[trackName] || {};
+  const haystack = [
+    String(trackName || ''),
+    tags.environment || '',
+    ...(Array.isArray(tags.elements) ? tags.elements : []),
+  ].join(' ').toLocaleLowerCase();
+  return avoidTerms.some((term) => {
+    const needle = String(term || '').trim().toLocaleLowerCase();
+    return needle.length >= 2 && haystack.includes(needle);
+  });
+};
+
+// Case-insensitive lookup of a catalog track inside the runtime library.
+const resolveLibraryName = (trackName, library) =>
+  library.find((name) => name.toLocaleLowerCase() === String(trackName || '').toLocaleLowerCase()) || null;
+
+// Rank the eligible library by tag overlap with a category (environment match
+// dominates, then element overlap), deterministic tie-break by sorted name.
+const nearestByTag = (category, eligible) => {
+  const catEnv = category.tags?.environment;
+  const catElements = new Set(category.tags?.elements || []);
+  const scored = eligible
+    .map((name) => {
+      const tags = SOUNDSCAPE.sound_library?.[name] || {};
+      const envScore = tags.environment && tags.environment === catEnv ? 100 : 0;
+      const elementOverlap = (Array.isArray(tags.elements) ? tags.elements : [])
+        .filter((element) => catElements.has(element)).length;
+      return { name, score: envScore + elementOverlap };
+    })
+    .filter((entry) => entry.score > 0)
+    .sort((left, right) => (right.score - left.score) || left.name.localeCompare(right.name));
+  return scored.length ? scored[0].name : null;
+};
+
+const pickDefaultTrack = (eligible) => {
+  const priority = SOUNDSCAPE.default_track_priority || [];
+  for (const preferred of priority) {
+    const match = resolveLibraryName(preferred, eligible);
+    if (match) return match;
+  }
+  return eligible[0] || null;
+};
+
+// R2 deterministic retrieval. Given the resolved intent (grounded sound_scene,
+// the chosen preset's default category, an optional explicit requested_track,
+// and grounded avoid terms) plus the runtime library, pick the best LOCAL track
+// and report the match quality + a needs-generation flag for coverage logging.
+//   requested_local        explicit grounded requested_track is available
+//   category_local         grounded sound_scene category has an available track
+//   preset_fallback_local  preset-affinity category has an available track
+//   needs_generation       category has NO available track (gap) -> nearest-by-tag
+//                          fallback so playback still works; flagged for seeding
+//   default                nothing matched -> safe default track
+const selectSoundscape = (
+  { soundScene, soundSceneEvidence, presetAffinityCategory, requestedTrack, avoid },
+  availableSounds,
+  soundscape,
+  userText,
+) => {
+  const categoriesById = Object.fromEntries((soundscape.categories || []).map((c) => [c.id, c]));
+  const avoidTerms = Array.isArray(avoid) ? avoid : [];
+  const eligible = (availableSounds || [])
+    .filter((name) => !isExcludedTrack(name) && !isAvoidedTrack(name, avoidTerms));
+
+  // (2) Resolve the category: a grounded sound_scene wins; otherwise fall back
+  // to the chosen preset's affinity category. Grounding reuses the verbatim-span
+  // mechanism (textContainsSpan) against user-authored text.
+  const sceneIsCategory = typeof soundScene === 'string'
+    && soundScene !== 'unspecified'
+    && Boolean(categoriesById[soundScene]);
+  const sceneGrounded = sceneIsCategory && textContainsSpan(soundSceneEvidence, userText);
+  const categoryId = sceneGrounded ? soundScene : presetAffinityCategory;
+  const category = categoriesById[categoryId]
+    || categoriesById[presetAffinityCategory]
+    || categoriesById[soundscape.default_category]
+    || (soundscape.categories || [])[0];
+  const resolvedCategoryId = category ? category.id : null;
+  const fromPreset = !sceneGrounded;
+
+  // (1) An explicit grounded requested_track that exists in the library wins
+  // outright (still respecting avoidance / exclusion).
+  if (requestedTrack) {
+    const match = resolveLibraryName(requestedTrack, eligible);
+    if (match) {
+      return {
+        categoryId: resolvedCategoryId,
+        track: match,
+        matchQuality: 'requested_local',
+        needsGeneration: false,
+        genPrompt: null,
+      };
+    }
+  }
+
+  // (3) The category's own local tracks intersected with the eligible library.
+  const localCandidates = (category?.local_tracks || [])
+    .map((name) => resolveLibraryName(name, eligible))
+    .filter(Boolean)
+    .sort((left, right) => left.localeCompare(right));
+  if (localCandidates.length > 0) {
+    return {
+      categoryId: resolvedCategoryId,
+      track: localCandidates[0],
+      matchQuality: fromPreset ? 'preset_fallback_local' : 'category_local',
+      needsGeneration: false,
+      genPrompt: null,
+    };
+  }
+
+  // (4) Coverage GAP: no local track for this category. Flag needs_generation
+  // and fall back to the nearest eligible track by tag overlap so playback still
+  // works now (nearest-by-tag first, then the safe default priority).
+  if (category) {
+    const fallback = nearestByTag(category, eligible) || pickDefaultTrack(eligible);
+    if (fallback) {
+      return {
+        categoryId: resolvedCategoryId,
+        track: fallback,
+        matchQuality: 'needs_generation',
+        needsGeneration: true,
+        genPrompt: category.gen_prompt || null,
+      };
+    }
+  }
+
+  // (5) Nothing at all available -> safe default track (may be null when the
+  // library is empty; the caller still gates volume separately).
+  return {
+    categoryId: resolvedCategoryId,
+    track: pickDefaultTrack(eligible),
+    matchQuality: 'default',
+    needsGeneration: false,
+    genPrompt: null,
+  };
 };
 
 const mapSensoryIntent = (intent, request) => {
@@ -1011,9 +1200,29 @@ const mapSensoryIntent = (intent, request) => {
 
   let color = intent.requested_color || preset.color_proxy_hex;
   color = parseHex(color, parseHex(preferences.soothingGradient?.end, '#0066FF'));
-  const track = findAvailableTrack(intent.requested_track, intent.sound_character, request.availableSounds);
-  if (intent.requested_track && track.toLocaleLowerCase() !== intent.requested_track.toLocaleLowerCase()) {
+
+  // R2: deterministic soundscape retrieval. The preset's affinity category is
+  // the default when the wish's sound_scene is unspecified or ungrounded.
+  const presetAffinityCategory = SOUNDSCAPE.preset_default_category?.[intent.presetId]
+    || SOUNDSCAPE.default_category;
+  const soundSelection = selectSoundscape(
+    {
+      soundScene: intent.sound_scene,
+      soundSceneEvidence: intent.sound_scene_evidence,
+      presetAffinityCategory,
+      requestedTrack: intent.requested_track,
+      avoid: intent.avoid,
+    },
+    request.availableSounds,
+    SOUNDSCAPE,
+    collectUserAuthoredText(request),
+  );
+  const track = soundSelection.track || '';
+  if (intent.requested_track && soundSelection.matchQuality !== 'requested_local') {
     applied.push('requested_sound_unavailable_local_fallback_used');
+  }
+  if (soundSelection.needsGeneration) {
+    applied.push('soundscape_needs_generation');
   }
   const avoidText = intent.avoid.join(' ').toLocaleLowerCase();
   const explicitlyAvoidsLight = /\b(light|lighting)\b|灯|光照/u.test(avoidText);
@@ -1056,6 +1265,17 @@ const mapSensoryIntent = (intent, request) => {
       },
     },
     applied,
+    soundSelection: {
+      categoryId: soundSelection.categoryId,
+      track: soundSelection.track,
+      matchQuality: soundSelection.matchQuality,
+      needsGeneration: soundSelection.needsGeneration,
+      genPrompt: soundSelection.genPrompt,
+      evidence: (intent.sound_scene && intent.sound_scene !== 'unspecified'
+        && soundSelection.matchQuality === 'category_local')
+        ? intent.sound_scene_evidence
+        : '',
+    },
   };
 };
 
@@ -1157,10 +1377,13 @@ const buildExplanation = (request, narrative, physiology, fusion, intent, parame
   };
 };
 
-const buildMappingTrace = (request, physiology, fusion, intent, parameters, appliedConstraints) => {
+const buildMappingTrace = (request, physiology, fusion, intent, parameters, appliedConstraints, soundSelection = null) => {
   const isZh = request.language === 'zh';
   const presetEvidence = intent.derivation?.preset?.evidence || '';
   const presetEvidenceIds = intent.preset?.evidence_ids || [];
+  const sel = soundSelection || { categoryId: null, matchQuality: 'default', needsGeneration: false };
+  const soundRuleZh = `声音经 R2 检索层从本地曲库确定性选择：类别 ${sel.categoryId || '默认'}、匹配质量 ${sel.matchQuality}${sel.needsGeneration ? '；本地缺该类，已标记待生成、暂用最接近本地音' : ''}。`;
+  const soundRuleEn = `Sound was retrieved deterministically from the local library by the R2 layer: category ${sel.categoryId || 'default'}, match quality ${sel.matchQuality}${sel.needsGeneration ? '; no local track for this category, flagged needs-generation and temporarily using the nearest local track' : ''}.`;
   return isZh ? {
     input_basis: request.inputMode === 'context_only'
       ? `仅使用可在用户叙述中逐字核对的证据${request.selfReport ? '与用户直接填写的 SAM 维度自评' : ''}。`
@@ -1175,7 +1398,7 @@ const buildMappingTrace = (request, physiology, fusion, intent, parameters, appl
       : `未找到支持任一预设的原文片段，回退到默认预设 ${intent.presetId}（场景族 ${intent.scene_family}）；参数复制自默认单元。`,
     light_rule: `版本化公式产生颜色 ${parameters.light.color}、亮度 ${parameters.light.brightness}，并受用户范围约束。`,
     wind_rule: `版本化公式产生风力 ${parameters.wind.motor_min}–${parameters.wind.motor_max}，周期与灯光同步。`,
-    sound_rule: `声音从本地白名单按 sound_character=${intent.sound_character} 确定性选择。`,
+    sound_rule: soundRuleZh,
     evidence_ids: [...new Set([
       ...(physiology?.evidenceIds || []),
       ...(request.selfReport ? [request.selfReport.evidenceId] : []),
@@ -1197,7 +1420,7 @@ const buildMappingTrace = (request, physiology, fusion, intent, parameters, appl
       : `No span supported a preset, so the default preset ${intent.presetId} was used (scene family ${intent.scene_family}); parameters copied from the default cell.`,
     light_rule: `The versioned formula produced ${parameters.light.color} at brightness ${parameters.light.brightness}, bounded by user limits.`,
     wind_rule: `The versioned formula produced airflow ${parameters.wind.motor_min}–${parameters.wind.motor_max}, synchronized with light.`,
-    sound_rule: `Sound was selected deterministically from the local allowlist for sound_character=${intent.sound_character}.`,
+    sound_rule: soundRuleEn,
     evidence_ids: [...new Set([
       ...(physiology?.evidenceIds || []),
       ...(request.selfReport ? [request.selfReport.evidenceId] : []),
@@ -1212,6 +1435,9 @@ export const buildAnalysisPrompt = (request) => {
   const explanationLanguage = request.language === 'zh' ? 'Simplified Chinese' : 'English';
   const presetList = PRESET_IDS
     .map((id) => `      - ${id}: ${PRESETS[id].label_en}${id === DEFAULT_PRESET_ID ? ' (default fallback)' : ''}`)
+    .join('\n');
+  const soundscapeList = SOUNDSCAPE_CATEGORIES
+    .map((category) => `      - ${category.id}: ${category.label_en}`)
     .join('\n');
   // Present the 困境二 guided-reflection narrative as labeled sub-fields when the
   // structured narrative is available; otherwise fall back to the single blob so
@@ -1250,6 +1476,9 @@ ${presetList}
        Put the chosen id in "preset" and a short VERBATIM span from the user's text in "preset_evidence". Do NOT output any numbers, levels, or hardware values. If no verbatim span supports a specific preset, return "${DEFAULT_PRESET_ID}" with an empty "preset_evidence".
     5. Every avoid item must contain a value and a verbatim evidence span. Do not infer avoidances.
     6. requested_color and requested_track are allowed only for explicit user requests. Include the exact evidence span. Return requested_color as a six-digit hex translation of the named color, or null.
+    6b. Classify the soundscape the user's wish evokes into exactly one "sound_scene" id from this closed list, with a short VERBATIM span in "sound_scene_evidence":
+${soundscapeList}
+       Choose the single closest category and copy the exact user wording that supports it. If no verbatim span supports any soundscape, return "unspecified" with an empty "sound_scene_evidence". Do NOT output numbers, physiology, hardware parameters, volumes, or track filenames here — only the category id and its verbatim span.
     7. The preset describes the atmosphere the user explicitly asked for, not a diagnosis. Do not invent continuous scores; code copies the chosen preset's bounded parameter cell.
     8. Explicit current feedback overrides older instructions. If no request is given, return the default preset id rather than inferring one from physiology or an emotion stereotype.
     9. Labels and short semantic fields must be in ${explanationLanguage}; JSON keys and enum values remain unchanged.
@@ -1351,6 +1580,9 @@ export const composeAnalysisResponse = (
     fusion,
     sensory_intent: normalized.sensoryIntent,
     parameters: mapped.parameters,
+    // R2: deterministic soundscape retrieval result. needsGeneration is a flag +
+    // coverage signal only; no audio is generated in the request path.
+    sound_selection: mapped.soundSelection,
     explanation,
     // Automatic remote search/generation is disabled in the evidence-first path.
     // A missing explicit request falls back to the deterministic local allowlist.
@@ -1363,6 +1595,7 @@ export const composeAnalysisResponse = (
     normalized.sensoryIntent,
     mapped.parameters,
     appliedConstraints,
+    mapped.soundSelection,
   );
   return response;
 };
@@ -1385,6 +1618,7 @@ export const __testables = {
   normalizeModelOutput,
   fuseEvidence,
   mapSensoryIntent,
+  selectSoundscape,
   containsPhysiologyReference,
   evidenceIsGrounded,
   interpolateHex,

@@ -4,6 +4,7 @@ import axios from 'axios';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import crypto from 'crypto';
 import { ElevenLabsClient } from '@elevenlabs/elevenlabs-js';
 import { ProxyAgent, setGlobalDispatcher } from 'undici';
 import { GoogleGenAI } from '@google/genai';
@@ -58,6 +59,32 @@ if (outboundProxyUrl) {
 app.use(cors());
 app.use(express.json({ limit: '15mb' }));
 
+// R2 coverage instrumentation: append one PII-free line per analysis so the
+// wish->soundscape-category hit rate (and generation-miss rate) can be reported.
+const SOUND_COVERAGE_LOG = path.join(RESEARCH_DIR, 'sound_coverage.jsonl');
+const anonId = (userName) => {
+  if (!userName || typeof userName !== 'string') return 'anon';
+  try { return crypto.createHash('sha256').update(userName).digest('hex').slice(0, 12); }
+  catch { return 'anon'; }
+};
+const logSoundCoverage = (req, result) => {
+  try {
+    const sel = result && result.sound_selection;
+    if (!sel) return;
+    const line = JSON.stringify({
+      ts: new Date().toISOString(),
+      user: anonId(req.body && req.body.userName),
+      soundScene: (result.sensory_intent && result.sensory_intent.sound_scene) || null,
+      categoryId: sel.categoryId || null,
+      matchQuality: sel.matchQuality || null,
+      needsGeneration: !!sel.needsGeneration,
+    }) + '\n';
+    fs.appendFileSync(SOUND_COVERAGE_LOG, line);
+  } catch (e) {
+    /* logging must never break analysis */
+  }
+};
+
 const withTimeout = (promise, timeoutMs, label) => {
   let timer;
   return Promise.race([
@@ -100,6 +127,7 @@ app.post('/api/analyze', async (req, res) => {
   console.log(`[analyze:${requestId}] started (${req.body?.inputMode || 'unknown mode'})`);
   try {
     const result = await withTimeout(analyzeStressRequest(req.body), 30_000, 'Analysis');
+    logSoundCoverage(req, result);
     console.log(`[analyze:${requestId}] completed in ${Date.now() - startedAt} ms`);
     res.json(result);
   } catch (error) {

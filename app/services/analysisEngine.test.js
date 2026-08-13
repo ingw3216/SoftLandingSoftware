@@ -65,6 +65,8 @@ const rawExtraction = {
   sensory_intent: {
     preset: 'warm_dim_cocoon',
     preset_evidence: 'quiet forest ambience',
+    sound_scene: 'forest_birds',
+    sound_scene_evidence: 'forest ambience',
     requested_color: '#0000FF',
     requested_color_evidence: 'blue light',
     requested_track: 'forest_ambient.mp3',
@@ -310,17 +312,158 @@ test('same intent maps deterministically inside user hardware bounds', () => {
   assert.equal(first.stress_score, undefined);
 });
 
-test('missing requested audio uses a recorded deterministic local fallback', () => {
+// --- R2 (retrieval layer): soundscape category selection ------------------
+
+// Build an extraction whose only sensory signal is a grounded soundscape wish
+// (no explicit requested_track), so the category-retrieval path is exercised.
+const sceneExtraction = (scene, evidence) => ({
+  narrative_state: {
+    explicit_emotions: [],
+    self_reported_activation: 'unclear',
+    activation_evidence: '',
+    support_need: '',
+    support_evidence: '',
+    uncertainty: 'low',
+  },
+  sensory_intent: {
+    preset: 'soft_neutral_default',
+    preset_evidence: '',
+    sound_scene: scene,
+    sound_scene_evidence: evidence,
+    requested_color: null,
+    requested_color_evidence: '',
+    requested_track: '',
+    requested_track_evidence: '',
+    avoid: [],
+  },
+  sound_query: null,
+});
+
+test('a grounded sound_scene selects that category and its local track', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context: 'I would love calm ocean waves tonight.',
+    availableSounds: ['forest_ambient.mp3', 'ocean_waves.mp3', 'tide.mp3'],
+  });
+  const result = composeAnalysisResponse(sceneExtraction('ocean_waves', 'ocean waves'), request);
+  assert.equal(result.sound_selection.categoryId, 'ocean_waves');
+  assert.equal(result.sound_selection.matchQuality, 'category_local');
+  assert.equal(result.sound_selection.needsGeneration, false);
+  assert.equal(result.sound_selection.track, 'ocean_waves.mp3');
+  assert.equal(result.parameters.sound.track, 'ocean_waves.mp3');
+});
+
+test('an ungrounded or absent sound_scene falls back to the preset-affinity category', () => {
+  // preset warm_dim_cocoon -> preset_default_category "fireplace"; the scene span
+  // is not present in the narrative, so the category comes from the preset.
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context: 'I want a warm dim cocoon to hide in.',
+    availableSounds: ['fireplace.mp3', 'ocean_waves.mp3'],
+  });
+  const ungrounded = sceneExtraction('summer_night', 'crickets at midnight');
+  ungrounded.sensory_intent.preset = 'warm_dim_cocoon';
+  ungrounded.sensory_intent.preset_evidence = 'warm dim cocoon';
+  const result = composeAnalysisResponse(ungrounded, request);
+  assert.equal(result.sound_selection.categoryId, 'fireplace');
+  assert.equal(result.sound_selection.matchQuality, 'preset_fallback_local');
+  assert.equal(result.sound_selection.track, 'fireplace.mp3');
+  assert.equal(result.sound_selection.needsGeneration, false);
+});
+
+test('a category with no local track is flagged needs_generation with a playable fallback', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context: 'I picture an open meadow with a soft breeze.',
+    availableSounds: ['forest_ambient.mp3'],
+  });
+  const result = composeAnalysisResponse(sceneExtraction('meadow', 'open meadow'), request);
+  assert.equal(result.sound_selection.categoryId, 'meadow');
+  assert.equal(result.sound_selection.matchQuality, 'needs_generation');
+  assert.equal(result.sound_selection.needsGeneration, true);
+  assert.ok(result.sound_selection.genPrompt && result.sound_selection.genPrompt.length > 0);
+  // Playback still works now: nearest available track by tag overlap.
+  assert.equal(result.sound_selection.track, 'forest_ambient.mp3');
+  assert.equal(result.parameters.sound.track, 'forest_ambient.mp3');
+  assert.ok(result.mapping_trace.applied_constraints.includes('soundscape_needs_generation'));
+});
+
+test('an explicit unavailable requested_track falls back through R2 category retrieval', () => {
   const request = __testables.validateRequest({
     ...baseRequest('context_only'),
     availableSounds: ['ocean_waves.mp3'],
   });
+  // rawExtraction: requested_track forest_ambient.mp3 (grounded but unavailable),
+  // sound_scene forest_birds (grounded) -> category has no available local track.
   const result = composeAnalysisResponse(rawExtraction, request);
+  assert.notEqual(result.sound_selection.matchQuality, 'requested_local');
   assert.equal(result.parameters.sound.track, 'ocean_waves.mp3');
   assert.equal(result.sound_query, null);
   assert.ok(result.mapping_trace.applied_constraints.includes(
     'requested_sound_unavailable_local_fallback_used',
   ));
+});
+
+test('explicit sound avoidance still zeroes sound volume', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context: 'Show me calm ocean waves but please no sound at all.',
+    availableSounds: ['ocean_waves.mp3'],
+  });
+  const avoided = sceneExtraction('ocean_waves', 'ocean waves');
+  avoided.sensory_intent.avoid = [{ value: 'sound', evidence: 'no sound at all' }];
+  const result = composeAnalysisResponse(avoided, request);
+  assert.equal(result.parameters.sound.volume, 0);
+  assert.ok(result.mapping_trace.applied_constraints.includes(
+    'sound_disabled_by_explicit_avoidance',
+  ));
+});
+
+test('exclude_from_recovery tracks are never selected by default', () => {
+  // A gap category (meadow) with only an excluded drum track available yields no
+  // playable track rather than the drum loop.
+  const onlyDrum = __testables.selectSoundscape(
+    {
+      soundScene: 'meadow',
+      soundSceneEvidence: 'open meadow',
+      presetAffinityCategory: 'neutral_bed',
+      requestedTrack: '',
+      avoid: [],
+    },
+    ['tribal-drum-beat.mp3'],
+    __testables.evidenceBase.sensory_mapping.soundscape,
+    'open meadow',
+  );
+  assert.equal(onlyDrum.track, null);
+  assert.notEqual(onlyDrum.track, 'tribal-drum-beat.mp3');
+
+  // With a calming track alongside the drum, the calming track is chosen.
+  const withNature = __testables.selectSoundscape(
+    {
+      soundScene: 'ocean_waves',
+      soundSceneEvidence: 'ocean waves',
+      presetAffinityCategory: 'neutral_bed',
+      requestedTrack: '',
+      avoid: [],
+    },
+    ['ocean_waves.mp3', 'tribal-drum-beat.mp3'],
+    __testables.evidenceBase.sensory_mapping.soundscape,
+    'ocean waves',
+  );
+  assert.equal(withNature.track, 'ocean_waves.mp3');
+  assert.equal(withNature.matchQuality, 'category_local');
+});
+
+test('soundscape retrieval is deterministic for the same inputs', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context: 'I picture an open meadow with a soft breeze.',
+    availableSounds: ['forest_ambient.mp3', 'ocean_waves.mp3'],
+  });
+  const first = composeAnalysisResponse(sceneExtraction('meadow', 'open meadow'), request);
+  const second = composeAnalysisResponse(sceneExtraction('meadow', 'open meadow'), request);
+  assert.deepEqual(first.sound_selection, second.sound_selection);
+  assert.deepEqual(first.parameters.sound, second.parameters.sound);
 });
 
 test('narrative and physiology conflict remains visible and requires confirmation', () => {
