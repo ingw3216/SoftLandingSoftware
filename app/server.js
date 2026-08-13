@@ -8,7 +8,7 @@ import crypto from 'crypto';
 import { ElevenLabsClient } from '@elevenlabs/elevenlabs-js';
 import { ProxyAgent, setGlobalDispatcher } from 'undici';
 import { GoogleGenAI } from '@google/genai';
-import { analyzeStressRequest, MAPPING_POLICY } from './services/analysisEngine.js';
+import { analyzeStressRequest, summarizeRecovery, MAPPING_POLICY } from './services/analysisEngine.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -138,8 +138,27 @@ app.post('/api/analyze', async (req, res) => {
       'A reflection narrative is required.',
       'PPG-derived PRV mode requires a quiet baseline and a separate reflection window.',
       'Output preferences are required.',
-      'Self-report valence and arousal must be integers from 1 to 9.',
+      'Self-report valence and arousal must be integers from 1 to 7.',
     ].includes(message) || /^physiology(?:\.| window)/.test(message);
+    res.status(isValidationError ? 400 : 502).json({ error: message });
+  }
+});
+
+// READ-ONLY post-session recovery summary. LLM-free, hardware-free: it runs the
+// same deterministic physiology analysis and returns only the settling-vs-
+// reflection recovery direction + a plain-language bilingual line. No coverage
+// logging here (no soundscape selection happens on this path).
+app.post('/api/recovery', (req, res) => {
+  try {
+    const { physiology, language } = req.body || {};
+    if (!physiology || typeof physiology !== 'object') {
+      return res.status(400).json({ error: 'physiology is required.' });
+    }
+    const result = summarizeRecovery(physiology, language === 'zh' ? 'zh' : 'en');
+    res.json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Recovery summary failed.';
+    const isValidationError = /^physiology/.test(message);
     res.status(isValidationError ? 400 : 502).json({ error: message });
   }
 });

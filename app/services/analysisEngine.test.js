@@ -654,6 +654,35 @@ test('R4: the fluency post-check rejects a rewrite that injects a new number', a
   assert.equal(accepted, faithfulText);
 });
 
+// --- FIX1: READ-ONLY post-session recovery summary -------------------------
+
+test('FIX1: summarizeRecovery on recovering physiology returns a clean bilingual line', () => {
+  // The shared fixture has a settling phase with higher variability / lower HR
+  // than reflection, so the settling-vs-reflection contrast is recovery_like.
+  const en = __testables.summarizeRecovery(physiology, 'en');
+  assert.equal(en.hasRecovery, true);
+  assert.equal(en.direction, 'recovery_like');
+  assert.ok(typeof en.line === 'string' && en.line.length > 0);
+  // FIREWALL: the line leaks no raw physiology (z / RMSSD / HR) terms or numbers.
+  assert.equal(__testables.containsPhysiologyReference(en.line), false);
+  assert.equal(/\d/.test(en.line), false);
+
+  const zh = __testables.summarizeRecovery(physiology, 'zh');
+  assert.equal(zh.hasRecovery, true);
+  assert.equal(zh.direction, 'recovery_like');
+  assert.ok(typeof zh.line === 'string' && zh.line.length > 0);
+  assert.notEqual(zh.line, en.line);
+});
+
+test('FIX1: summarizeRecovery with insufficient settling reports no recovery, silently', () => {
+  const noSettling = { ...physiology };
+  delete noSettling.settlingSamples;
+  const result = __testables.summarizeRecovery(noSettling, 'en');
+  assert.equal(result.hasRecovery, false);
+  assert.equal(result.line, null);
+  assert.equal(result.direction, 'insufficient');
+});
+
 test('context-only user-facing explanation values contain no physiology claim', () => {
   const request = __testables.validateRequest(baseRequest('context_only'));
   const result = composeAnalysisResponse(rawExtraction, request);

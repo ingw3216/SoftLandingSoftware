@@ -1,6 +1,6 @@
 
 import React, { useEffect, useState, useMemo, useRef } from 'react';
-import { analyzeStressData } from './services/geminiService';
+import { analyzeStressData, fetchRecovery, RecoverySummary } from './services/geminiService';
 import { exportToJson } from './utils/fileUtils';
 import { getTexts } from './utils/translations';
 import { AiOutputParams, AiResponse, OutputPreferences, InputMode, Language, PhysiologyInput, PhysiologySample, SelfReportInput, NarrativeInput } from './types';
@@ -150,14 +150,12 @@ const takeRecentIbiWindow = (samples: PhysiologySample[], targetSeconds = 60) =>
   return selected;
 };
 
-const PHYSIOLOGY_WINDOW_SECONDS = 60;
 // 困境一 / P0: three tagged phases. baseline is now an explicit 3-minute quiet
 // reference; reflection is captured around narration; settling is captured
 // continuously (no user click) while the multi-sensory experience runs.
 const PHYSIOLOGY_BASELINE_SECONDS = 180;
 const REFLECTION_MIN_WARN_SECONDS = 120;
 const MIN_VALID_INTERVALS = 30;
-const PHYSIOLOGY_PREP_SECONDS = 5;
 // Keep every sensor sample in the ref, but commit a display snapshot at most
 // once per second. Hardware timing stays intact without repainting the entire
 // interface for every heartbeat.
@@ -232,7 +230,6 @@ const App: React.FC = () => {
   const [currentWindowSamples, setCurrentWindowSamples] = useState<PhysiologySample[]>([]);
   const currentWindowSamplesRef = useRef<PhysiologySample[]>([]);
   const [currentWindowPhase, setCurrentWindowPhase] = useState<PhysiologyWindowPhase>('idle');
-  const [currentWindowPrepRemaining, setCurrentWindowPrepRemaining] = useState(0);
   const [currentWindowStartedAt, setCurrentWindowStartedAt] = useState<string | null>(null);
   const currentWindowStartedAtRef = useRef<string | null>(null);
   const currentWindowPrepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -264,6 +261,11 @@ const App: React.FC = () => {
   const [experienceStatus, setExperienceStatus] = useState<'idle' | 'running' | 'ended'>('idle');
   const [experienceRemaining, setExperienceRemaining] = useState(EXPERIENCE_DURATION_SECONDS);
   const [experienceEndReason, setExperienceEndReason] = useState<'completed' | 'stopped' | null>(null);
+  // FIX1: auto, READ-ONLY post-session recovery summary (settling vs reflection).
+  // Fetched exactly once when the experience ends, from an LLM-free/hardware-free
+  // route. It NEVER mutates aiResult, enable* flags, or sends a device command.
+  const [recoverySummary, setRecoverySummary] = useState<RecoverySummary | null>(null);
+  const recoveryFetchedRef = useRef<boolean>(false);
 
   // Memory Bank Animation State
   const [hasNewMemory, setHasNewMemory] = useState<boolean>(false);
@@ -297,6 +299,10 @@ const App: React.FC = () => {
   const [soundLibrary, setSoundLibrary] = useState<string[]>([]);
 
   useEffect(() => {
+    // A fresh/absent result clears the previous read-only recovery card and
+    // re-arms the one-shot fetch guard so the next experience can produce its own.
+    setRecoverySummary(null);
+    recoveryFetchedRef.current = false;
     if (!aiResult) {
       setExperienceStatus('idle');
       setExperienceRemaining(EXPERIENCE_DURATION_SECONDS);
@@ -358,6 +364,75 @@ const App: React.FC = () => {
     settlingSamplesRef.current = tagged;
     setSettlingSampleCount(tagged.length);
   }, [experienceStatus, physiologySamples]);
+
+  // FIX1: auto, READ-ONLY post-session recovery. Fires ONCE when the experience
+  // ends. If settling captured enough valid beats (same settlingReady / min-
+  // interval check loadPhysiology uses), it packages the three-phase physiology
+  // exactly as loadPhysiology does and calls the LLM-free /api/recovery route.
+  // It only sets recoverySummary — it NEVER touches aiResult, enable* flags, or
+  // sends any device command. Insufficient settling or a failed call stays silent.
+  useEffect(() => {
+    if (experienceStatus !== 'ended') return;
+    if (recoveryFetchedRef.current) return;
+    if (inputMode !== 'hrv_context') return;
+    recoveryFetchedRef.current = true; // one-shot guard, set before any await
+
+    const baseline = physiologyBaselineRef.current;
+    const capturedAt = baselineCapturedAtRef.current;
+    const windowStartedAt = currentWindowStartedAtRef.current;
+    const current = currentWindowSamplesRef.current;
+    const settling = settlingSamplesRef.current;
+    const settlingReady = settling.length >= MIN_VALID_INTERVALS && settlingStartedAtRef.current;
+    // Same sufficiency gates as loadPhysiology; if any fail, show nothing.
+    if (
+      baseline.length < MIN_VALID_INTERVALS
+      || !capturedAt
+      || !windowStartedAt
+      || current.length < MIN_VALID_INTERVALS
+      || !settlingReady
+    ) {
+      return;
+    }
+
+    const reflectionEndedAt = current[current.length - 1]?.timestamp || new Date().toISOString();
+    const physiology: PhysiologyInput = {
+      source: 'AuraFlowDevice',
+      measurementKind: 'PPG_PRV',
+      baselineCapturedAt: capturedAt,
+      currentWindowStartedAt: windowStartedAt,
+      baselineSamples: baseline,
+      samples: current,
+      settlingSamples: settling,
+      phases: {
+        baseline: {
+          startedAt: baselineWindowStartedAt || baseline[0]?.timestamp || capturedAt,
+          endedAt: capturedAt,
+          samples: baseline,
+        },
+        reflection: {
+          startedAt: windowStartedAt,
+          endedAt: reflectionEndedAt,
+          samples: current,
+        },
+        settling: {
+          startedAt: settlingStartedAtRef.current as string,
+          endedAt: settling[settling.length - 1]?.timestamp || new Date().toISOString(),
+          samples: settling,
+        },
+      },
+    };
+
+    let cancelled = false;
+    (async () => {
+      const summary = await fetchRecovery(physiology, language);
+      if (cancelled) return;
+      // Only render when the read-only contrast is meaningful; otherwise silent.
+      if (summary && summary.hasRecovery && summary.line) {
+        setRecoverySummary(summary);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [experienceStatus, inputMode, language, baselineWindowStartedAt]);
 
   const experienceParams = useMemo<AiOutputParams | null>(() => {
     if (!aiResult) return null;
@@ -442,7 +517,6 @@ const App: React.FC = () => {
       setBaselineCapturedAt(null);
       setCurrentWindowSamples([]);
       setCurrentWindowPhase('idle');
-      setCurrentWindowPrepRemaining(0);
       setCurrentWindowStartedAt(null);
   };
 
@@ -470,7 +544,6 @@ const App: React.FC = () => {
       setCurrentWindowSamples([]);
       setCurrentWindowStartedAt(null);
       setCurrentWindowPhase('idle');
-      setCurrentWindowPrepRemaining(0);
       setPhysiologyStatus('loading');
       setPhysiologyError(language === 'zh'
         ? '正在记录叙述前安静参考：请坐稳、停止说话和打字，倒计时从第一个有效心搏开始。'
@@ -525,7 +598,6 @@ const App: React.FC = () => {
           setCurrentWindowSamples([]);
           setCurrentWindowStartedAt(null);
           setCurrentWindowPhase('idle');
-          setCurrentWindowPrepRemaining(0);
       }
       activeWindowRef.current = null;
       setPhysiologyStatus(physiologySamplesRef.current.length ? 'ready' : 'idle');
@@ -1207,7 +1279,10 @@ const App: React.FC = () => {
           language,
           soundLibrary, // Pass dynamic library
           isRegeneration ? aiResult : null,
-          isRegeneration ? negotiationFeedback : undefined
+          isRegeneration ? negotiationFeedback : undefined,
+          // FIX4: thread the user name so the server coverage log carries a stable
+          // hashed id instead of 'anon'. The server hashes it; no raw PII is stored.
+          userName
       );
 
       setAiResult(response);
@@ -2051,16 +2126,20 @@ const App: React.FC = () => {
                             />
                          </div>
 
-                         {/* User Subjective Instructions */}
+                         {/* FIX2: first-pass "desired settling environment" wish box.
+                             Reuses the SAME label/placeholder as the R4 NegotiationPanel
+                             wish box so the concept reads identically across passes. It
+                             still feeds preferences.userInstructions, which
+                             buildAnalysisPrompt already reads — no prompt change needed. */}
                          <div className="mt-5">
                             <label className="block text-sm font-bold text-stone-500 uppercase tracking-wide mb-2.5">
-                                {txt.userInstructionsLabel}
+                                {txt.desiredEnvLabel}
                             </label>
                             <textarea
                                 className="w-full h-24 bg-white/60 border border-stone-200/80 rounded-2xl p-4 text-base text-stone-700 focus:ring-4 focus:ring-rose-100 focus:border-rose-300 focus:outline-none resize-none shadow-sm transition-all leading-relaxed"
                                 value={preferences.userInstructions}
                                 onChange={(e) => setPreferences({ ...preferences, userInstructions: e.target.value })}
-                                placeholder={txt.userInstructionsPlaceholder}
+                                placeholder={txt.desiredEnvPlaceholder}
                             />
                             <p className="text-xs text-stone-400 mt-2 ml-1">{txt.userInstructionsHelp}</p>
                          </div>
@@ -2161,6 +2240,23 @@ const App: React.FC = () => {
                   )}
                 </section>
 
+                {/* FIX1: auto, READ-ONLY post-session recovery card. Rendered only
+                    when the LLM-free recovery contrast is meaningful. It never drives
+                    hardware and never changes the analysis result or enable flags. */}
+                {recoverySummary && recoverySummary.line && (
+                  <section
+                    className="rounded-3xl border border-emerald-100 bg-emerald-50/60 px-6 py-5 shadow-sm"
+                    aria-live="polite"
+                  >
+                    <h3 className="text-sm font-bold uppercase tracking-widest text-emerald-600">
+                      {txt.recoveryCardTitle}
+                    </h3>
+                    <p className="mt-2 text-lg font-medium leading-relaxed text-stone-700">
+                      {recoverySummary.line}
+                    </p>
+                  </section>
+                )}
+
                 {/* Collapsible Device Simulator Section - Glassmorphism */}
                 <div className="bg-white/70 backdrop-blur-xl rounded-[2.5rem] border border-white/60 shadow-[0_8px_32px_rgba(255,255,255,0.5)] overflow-hidden">
                    <div
@@ -2179,11 +2275,20 @@ const App: React.FC = () => {
 
                    <div className={`transition-all duration-700 ease-in-out border-t border-white/40 ${isSimulatorOpen ? 'max-h-[1400px] opacity-100 p-8' : 'max-h-0 opacity-0 p-0 overflow-hidden'}`}>
                        <React.Suspense fallback={<div className="p-8 text-center text-sm text-stone-400">{language === 'zh' ? '正在加载环境控制面板…' : 'Loading environment controls…'}</div>}>
+                       {/* FIX3: honest 0–100 ambience intensity derived from the RESOLVED
+                           params actually being displayed (a simple blend of the chosen light
+                           brightness and sound volume) instead of the never-emitted
+                           sensory_load/stress_score, which pinned the gauge at 35. */}
                        <DeviceSimulator
                           params={experienceParams || aiResult.parameters}
                           preferences={preferences}
                           language={language}
-                          sensoryLoad={aiResult.sensory_intent?.sensory_load ?? aiResult.stress_score ?? 35}
+                          sensoryLoad={(() => {
+                            const p = experienceParams || aiResult.parameters;
+                            const brightness = Number(p.light?.brightness) || 0;
+                            const volume = Math.max(0, Math.min(1, Number(p.sound?.volume) || 0));
+                            return Math.round(100 * ((brightness / 255) * 0.5 + volume * 0.5));
+                          })()}
                           strategy={aiResult.strategy}
                           bleCharacteristic={bleCharacteristic}
                           serialWriter={serialWriter}

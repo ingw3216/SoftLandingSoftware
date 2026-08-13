@@ -1578,6 +1578,46 @@ const wishImpliesVoice = (request, intent) => {
     || /人声|说话|讲话|对话|语音|嗓音|歌声|唱歌|歌词|低语|旁白|念白/u.test(haystack);
 };
 
+// Shared plain-language recovery sentence (settling-vs-reflection contrast).
+// Bilingual, physiology-number-free. Reused by both the R4 settling summary body
+// and the READ-ONLY post-session recovery card (summarizeRecovery). Returns null
+// for an insufficient/unknown direction so callers can decide to show nothing.
+const recoveryLineFor = (recoveryDir, isZh) => {
+  if (recoveryDir === 'recovery_like') {
+    return isZh
+      ? '在随后的体验里，身体慢慢放松了下来。'
+      : 'During the experience that followed, your body gradually eased.';
+  }
+  if (recoveryDir === 'activation_like') {
+    return isZh
+      ? '在随后的体验里，身体还没有明显放松。'
+      : "During the experience that followed, your body hadn't clearly eased yet.";
+  }
+  if (recoveryDir === 'stable') {
+    return isZh
+      ? '随后的体验里，身体保持平稳。'
+      : 'During the experience, your body stayed steady.';
+  }
+  return null;
+};
+
+// READ-ONLY, LLM-free, hardware-free post-session recovery summary. Runs the
+// EXISTING deterministic physiology analysis and reports only the settling-vs-
+// reflection recovery direction as a plain-language bilingual line. It uses ONLY
+// the physiology: it never calls mapSensoryIntent, never touches actuator params,
+// and never calls the LLM. Insufficient settling -> hasRecovery false, line null.
+export const summarizeRecovery = (physiologyInput, language) => {
+  const isZh = language === 'zh';
+  const analysis = analyzePhysiology(physiologyInput);
+  const recovery = analysis?.contrasts?.recovery || null;
+  const direction = recovery?.direction || 'insufficient';
+  const line = analysis && analysis.quality !== 'insufficient'
+    ? recoveryLineFor(direction, isZh)
+    : null;
+  const hasRecovery = line !== null;
+  return { direction, hasRecovery, line };
+};
+
 const buildSettlingSummary = (request, response) => {
   const isZh = request.language === 'zh';
   const intent = response.sensory_intent || {};
@@ -1616,19 +1656,8 @@ const buildSettlingSummary = (request, response) => {
         ? '这次的身体状态信号比较混合，没有给出清晰方向。'
         : "The body-state signals this time were mixed and didn't point clearly one way.");
     }
-    if (recoveryDir === 'recovery_like') {
-      parts.push(isZh
-        ? '在随后的体验里，身体慢慢放松了下来。'
-        : 'During the experience that followed, your body gradually eased.');
-    } else if (recoveryDir === 'activation_like') {
-      parts.push(isZh
-        ? '在随后的体验里，身体还没有明显放松。'
-        : "During the experience that followed, your body hadn't clearly eased yet.");
-    } else if (recoveryDir === 'stable') {
-      parts.push(isZh
-        ? '随后的体验里，身体保持平稳。'
-        : 'During the experience, your body stayed steady.');
-    }
+    const recoveryLine = recoveryLineFor(recoveryDir, isZh);
+    if (recoveryLine) parts.push(recoveryLine);
     if (fusion.status === 'conflicting_evidence') {
       conflictNote = isZh
         ? '不过，你所描述的和身体呈现的状态并不完全一致——两者都保留，我们不下结论。'
@@ -2031,6 +2060,8 @@ export const __testables = {
   evidenceIsGrounded,
   interpolateHex,
   buildSettlingSummary,
+  recoveryLineFor,
+  summarizeRecovery,
   passesSmoothGuard,
   smoothSettlingSummary,
   evidenceBase,

@@ -55,6 +55,35 @@ export const processVoiceInput = async (audioBlob: Blob, language: Language): Pr
   }
 };
 
+// READ-ONLY post-session recovery contrast. Posts ONLY the three-phase physiology
+// to the LLM-free, hardware-free `/api/recovery` route and returns the settling-
+// vs-reflection direction + a plain-language line. Never drives hardware and never
+// mutates the analysis result. Returns null on any error so the caller stays silent.
+export interface RecoverySummary {
+  direction: string;
+  hasRecovery: boolean;
+  line: string | null;
+}
+
+export const fetchRecovery = async (
+  physiology: PhysiologyInput,
+  language: Language,
+): Promise<RecoverySummary | null> => {
+  try {
+    const response = await fetch('/api/recovery', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ physiology, language }),
+    });
+    if (!response.ok) return null;
+    const payload = await response.json().catch(() => null);
+    if (!payload || typeof payload !== 'object') return null;
+    return payload as RecoverySummary;
+  } catch {
+    return null;
+  }
+};
+
 export const analyzeStressData = async (
   inputMode: InputMode,
   physiology: PhysiologyInput | null,
@@ -70,6 +99,10 @@ export const analyzeStressData = async (
   availableSounds: string[],
   previousResponse?: AiResponse | null,
   negotiationFeedback?: string,
+  // Threaded through so the server-side coverage log can attribute each analysis
+  // to a stable hashed id instead of 'anon'. The server hashes it; no raw PII is
+  // stored downstream.
+  userName?: string,
 ): Promise<AiResponse> => {
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), ANALYSIS_TIMEOUT_MS);
@@ -90,6 +123,7 @@ export const analyzeStressData = async (
         availableSounds,
         previousResponse,
         negotiationFeedback,
+        userName,
       }),
     });
 

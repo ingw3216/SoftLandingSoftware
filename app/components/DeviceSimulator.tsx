@@ -64,6 +64,12 @@ const DeviceSimulator: React.FC<DeviceSimulatorProps> = ({ params, preferences, 
         motorMax = enableWind ? clampPwm(w.motor_max) : 0;
         motorMin = enableWind ? Math.min(clampPwm(w.motor_min), motorMax) : 0;
 
+        // R3: mirror the serial frame's asymmetric pacer on BLE too. The scalar
+        // breath_cycle still rides in light; the optional top-level "br":[inhale,
+        // exhale] carries the split. Old firmware ignores the unknown key and
+        // stays symmetric. Fall back to a symmetric split when breath is absent.
+        const bleBreath = l.breath || { inhaleSec: l.breath_cycle / 2, exhaleSec: l.breath_cycle / 2 };
+
         // Standard Payload (used for BLE)
         currentPayloadToSend = payload || {
             light: {
@@ -76,7 +82,8 @@ const DeviceSimulator: React.FC<DeviceSimulatorProps> = ({ params, preferences, 
                 motor_max: motorMax,
                 motor_min: motorMin,
                 motor_breath_cycle: w.motor_breath_cycle
-            }
+            },
+            br: [bleBreath.inhaleSec, bleBreath.exhaleSec]
         };
     }
 
