@@ -12,10 +12,15 @@ const evidenceBase = JSON.parse(
 
 const ACTIVATION_LEVELS = ['low', 'moderate', 'high', 'unclear'];
 const UNCERTAINTY_LEVELS = ['low', 'medium', 'high'];
-const SOUND_CHARACTERS = ['quiet_nature', 'water', 'forest', 'warm_fire', 'tonal', 'minimal', 'none'];
-const INTENT_LEVELS = ['low', 'moderate', 'high', 'unspecified'];
-const PALETTE_LEVELS = ['start', 'middle', 'end', 'unspecified'];
 const MIN_INTERVALS = evidenceBase.physiology_policy.minimum_intervals;
+
+// R1: the LLM classifies the requested atmosphere into exactly one of a small,
+// closed set of evidence-anchored presets. The old fake-continuous 0-100 layer
+// (categorical_intent_values -> chained lerp) is gone; code copies the chosen
+// preset's bounded parameter cell.
+const PRESETS = evidenceBase.sensory_mapping.presets;
+const PRESET_IDS = Object.keys(PRESETS);
+const DEFAULT_PRESET_ID = evidenceBase.sensory_mapping.default_preset;
 
 export const MAPPING_POLICY = {
   version: 'softlanding-evidence-first-v5',
@@ -92,16 +97,11 @@ const extractionSchema = {
     sensory_intent: {
       type: Type.OBJECT,
       properties: {
-        sensory_load_level: { type: Type.STRING, enum: INTENT_LEVELS },
-        sensory_load_evidence: { type: Type.STRING },
-        openness_level: { type: Type.STRING, enum: INTENT_LEVELS },
-        openness_evidence: { type: Type.STRING },
-        rhythmicity_level: { type: Type.STRING, enum: INTENT_LEVELS },
-        rhythmicity_evidence: { type: Type.STRING },
-        palette_position_level: { type: Type.STRING, enum: PALETTE_LEVELS },
-        palette_position_evidence: { type: Type.STRING },
-        sound_character: { type: Type.STRING, enum: SOUND_CHARACTERS },
-        sound_character_evidence: { type: Type.STRING },
+        // R1: the model classifies the requested atmosphere into exactly one
+        // closed-enum preset and returns the verbatim span that supports it. No
+        // numbers are emitted; the preset's cell is copied deterministically.
+        preset: { type: Type.STRING, enum: PRESET_IDS },
+        preset_evidence: { type: Type.STRING },
         requested_color: { type: Type.STRING, nullable: true },
         requested_color_evidence: { type: Type.STRING },
         requested_track: { type: Type.STRING },
@@ -119,16 +119,8 @@ const extractionSchema = {
         },
       },
       required: [
-        'sensory_load_level',
-        'sensory_load_evidence',
-        'openness_level',
-        'openness_evidence',
-        'rhythmicity_level',
-        'rhythmicity_evidence',
-        'palette_position_level',
-        'palette_position_evidence',
-        'sound_character',
-        'sound_character_evidence',
+        'preset',
+        'preset_evidence',
         'requested_color',
         'requested_color_evidence',
         'requested_track',
@@ -814,8 +806,43 @@ const analyzePhysiology = (physiology) => {
   };
 };
 
+// R1: resolve the model's proposed preset. A non-default preset is accepted only
+// when its preset_evidence is a verbatim span in user-authored text (reusing the
+// existing grounding mechanism); otherwise fall back to the default preset and
+// record `ungrounded_preset_defaulted`. Absent/unknown presets (including old
+// numeric-shaped extractions) fall through silently to the default.
+const resolvePreset = (rawIntent, request, warnings) => {
+  const proposedId = typeof rawIntent?.preset === 'string' && PRESET_IDS.includes(rawIntent.preset)
+    ? rawIntent.preset
+    : null;
+  const evidence = String(rawIntent?.preset_evidence || '').trim();
+
+  if (!proposedId || proposedId === DEFAULT_PRESET_ID) {
+    return {
+      id: DEFAULT_PRESET_ID,
+      cell: PRESETS[DEFAULT_PRESET_ID],
+      evidence: '',
+      grounded: false,
+    };
+  }
+  if (!evidenceIsGrounded(evidence, request)) {
+    warnings.push('ungrounded_preset_defaulted');
+    return {
+      id: DEFAULT_PRESET_ID,
+      cell: PRESETS[DEFAULT_PRESET_ID],
+      evidence: '',
+      grounded: false,
+    };
+  }
+  return {
+    id: proposedId,
+    cell: PRESETS[proposedId],
+    evidence,
+    grounded: true,
+  };
+};
+
 const normalizeModelOutput = (rawOutput, request) => {
-  const defaults = evidenceBase.sensory_mapping.default_intent;
   const warnings = [];
   const rawNarrative = rawOutput?.narrative_state || {};
   const explicitEmotions = Array.isArray(rawNarrative.explicit_emotions)
@@ -847,65 +874,9 @@ const normalizeModelOutput = (rawOutput, request) => {
   if (rawNarrative.support_need && !supportGrounded) warnings.push('ungrounded_support_need_removed');
 
   const rawIntent = rawOutput?.sensory_intent || {};
-  const resolveCategoricalIntent = ({ level, evidence, levels, values, fallback, warning }) => {
-    const normalizedLevel = levels.includes(level) ? level : 'unspecified';
-    const normalizedEvidence = String(evidence || '').trim();
-    if (normalizedLevel === 'unspecified') {
-      return { value: fallback, level: 'unspecified', evidence: '' };
-    }
-    if (!evidenceIsGrounded(normalizedEvidence, request)) {
-      warnings.push(warning);
-      return { value: fallback, level: 'unspecified', evidence: '' };
-    }
-    return {
-      value: values[normalizedLevel],
-      level: normalizedLevel,
-      evidence: normalizedEvidence,
-    };
-  };
-  const intentValues = evidenceBase.sensory_mapping.categorical_intent_values;
-  const paletteValues = evidenceBase.sensory_mapping.categorical_palette_values;
-  const sensoryLoad = resolveCategoricalIntent({
-    level: rawIntent.sensory_load_level,
-    evidence: rawIntent.sensory_load_evidence,
-    levels: INTENT_LEVELS,
-    values: intentValues,
-    fallback: defaults.sensory_load,
-    warning: 'ungrounded_sensory_load_removed',
-  });
-  const openness = resolveCategoricalIntent({
-    level: rawIntent.openness_level,
-    evidence: rawIntent.openness_evidence,
-    levels: INTENT_LEVELS,
-    values: intentValues,
-    fallback: defaults.openness,
-    warning: 'ungrounded_openness_removed',
-  });
-  const rhythmicity = resolveCategoricalIntent({
-    level: rawIntent.rhythmicity_level,
-    evidence: rawIntent.rhythmicity_evidence,
-    levels: INTENT_LEVELS,
-    values: intentValues,
-    fallback: defaults.rhythmicity,
-    warning: 'ungrounded_rhythmicity_removed',
-  });
-  const palettePosition = resolveCategoricalIntent({
-    level: rawIntent.palette_position_level,
-    evidence: rawIntent.palette_position_evidence,
-    levels: PALETTE_LEVELS,
-    values: paletteValues,
-    fallback: defaults.palette_position,
-    warning: 'ungrounded_palette_position_removed',
-  });
+  const preset = resolvePreset(rawIntent, request, warnings);
+  const presetCell = preset.cell;
 
-  const soundCharacterEvidence = String(rawIntent.sound_character_evidence || '').trim();
-  const soundCharacterGrounded = evidenceIsGrounded(soundCharacterEvidence, request);
-  const soundCharacter = SOUND_CHARACTERS.includes(rawIntent.sound_character) && soundCharacterGrounded
-    ? rawIntent.sound_character
-    : defaults.sound_character;
-  if (rawIntent.sound_character && rawIntent.sound_character !== defaults.sound_character && !soundCharacterGrounded) {
-    warnings.push('ungrounded_sound_character_removed');
-  }
   const requestedColorEvidence = String(rawIntent.requested_color_evidence || '').trim();
   const colorGrounded = evidenceIsGrounded(requestedColorEvidence, request);
   const rawRequestedColor = String(rawIntent.requested_color || '').toUpperCase();
@@ -942,24 +913,23 @@ const normalizeModelOutput = (rawOutput, request) => {
         : 'high',
     },
     sensoryIntent: {
-      sensory_load: sensoryLoad.value,
-      openness: openness.value,
-      rhythmicity: rhythmicity.value,
-      palette_position: palettePosition.value,
-      sound_character: soundCharacter,
+      presetId: preset.id,
+      presetLabel: request.language === 'zh' ? presetCell.label_zh : presetCell.label_en,
+      preset: presetCell,
+      scene_family: presetCell.scene_family,
+      // sound stays on the EXISTING sound_character enum (R2 will enrich it); the
+      // preset cell supplies the character used by the deterministic allowlist.
+      sound_character: presetCell.sound_character,
       requested_color: requestedColor,
       requested_color_evidence: requestedColor ? requestedColorEvidence : '',
       requested_track: requestedTrack,
       requested_track_evidence: requestedTrack ? requestedTrackEvidence : '',
       avoid: avoidEntries.map((entry) => entry.value),
       derivation: {
-        sensory_load: sensoryLoad,
-        openness,
-        rhythmicity,
-        palette_position: palettePosition,
-        sound_character: {
-          level: soundCharacterGrounded ? soundCharacter : 'unspecified',
-          evidence: soundCharacterGrounded ? soundCharacterEvidence : '',
+        preset: {
+          id: preset.id,
+          evidence: preset.evidence,
+          grounded: preset.grounded,
         },
         avoid: avoidEntries,
       },
@@ -1015,7 +985,6 @@ const findAvailableTrack = (requestedTrack, soundCharacter, library) => {
 
 const mapSensoryIntent = (intent, request) => {
   const preferences = request.preferences;
-  const mapping = evidenceBase.sensory_mapping;
   const applied = [];
   const minBrightness = clamp(preferences.minBrightness, 0, 255);
   const maxBrightness = clamp(preferences.maxBrightness, minBrightness, 255);
@@ -1025,40 +994,22 @@ const mapSensoryIntent = (intent, request) => {
   const maxVolumeAxis = clamp(preferences.maxVolume, minVolumeAxis, 255);
   const cycle = clamp(preferences.preferredBreathCycle, 2, 12);
 
-  const brightnessFraction = lerp(
-    mapping.brightness_fraction.minimum,
-    mapping.brightness_fraction.maximum,
-    intent.sensory_load / 100,
-  );
-  let brightness = Math.round(lerp(minBrightness, maxBrightness, brightnessFraction));
+  // R1: parameters are copied from the resolved preset's bounded cell. The
+  // preset fractions (already in [0,1]) are lerped into the user's own hard
+  // bounds, so user min/max still win. Old numeric knobs are gone; a legacy or
+  // missing preset was already collapsed to the default cell upstream.
+  const preset = intent.preset || evidenceBase.sensory_mapping.presets[evidenceBase.sensory_mapping.default_preset];
 
-  const centerFraction = lerp(
-    mapping.airflow_center_fraction.minimum,
-    mapping.airflow_center_fraction.maximum,
-    intent.openness / 100,
-  );
-  const spanFraction = lerp(
-    mapping.airflow_span_fraction.minimum,
-    mapping.airflow_span_fraction.maximum,
-    intent.rhythmicity / 100,
-  );
-  const motorCenter = lerp(minMotor, maxMotor, centerFraction);
-  const motorSpan = (maxMotor - minMotor) * spanFraction;
+  let brightness = Math.round(lerp(minBrightness, maxBrightness, preset.brightness_band.min));
+
+  const motorCenter = lerp(minMotor, maxMotor, preset.airflow_center_fraction);
+  const motorSpan = (maxMotor - minMotor) * preset.airflow_span_fraction;
   let motorMinimum = Math.round(clamp(motorCenter - (motorSpan / 2), minMotor, maxMotor));
   let motorMaximum = Math.round(clamp(motorCenter + (motorSpan / 2), motorMinimum, maxMotor));
 
-  const volumeFraction = lerp(
-    mapping.sound_volume_fraction.minimum,
-    mapping.sound_volume_fraction.maximum,
-    intent.sensory_load / 100,
-  );
-  let volume = lerp(minVolumeAxis, maxVolumeAxis, volumeFraction) / 255;
+  let volume = lerp(minVolumeAxis, maxVolumeAxis, preset.volume_band.min) / 255;
 
-  let color = intent.requested_color || interpolateHex(
-    preferences.soothingGradient?.start,
-    preferences.soothingGradient?.end,
-    intent.palette_position / 100,
-  );
+  let color = intent.requested_color || preset.color_proxy_hex;
   color = parseHex(color, parseHex(preferences.soothingGradient?.end, '#0066FF'));
   const track = findAvailableTrack(intent.requested_track, intent.sound_character, request.availableSounds);
   if (intent.requested_track && track.toLocaleLowerCase() !== intent.requested_track.toLocaleLowerCase()) {
@@ -1100,11 +1051,7 @@ const mapSensoryIntent = (intent, request) => {
       },
       sound: {
         track,
-        playback_speed: round(lerp(
-          mapping.playback_speed.minimum,
-          mapping.playback_speed.maximum,
-          intent.rhythmicity / 100,
-        ), 2),
+        playback_speed: round(clamp(preset.playback_speed, 0.5, 1.5), 2),
         volume: round(clamp(volume, 0, 1), 3),
       },
     },
@@ -1199,8 +1146,8 @@ const buildExplanation = (request, narrative, physiology, fusion, intent, parame
     : `The evidence relation is **${fusion.status}** with **${fusion.certainty}** certainty. Conflicting narrative and bodily trajectories are not forcibly merged; the interpretation remains for the user to confirm.`;
 
   const outputText = isZh
-    ? `硬件参数不是由模型自由生成。代码根据感官意图（负荷 **${intent.sensory_load}**、开放感 **${intent.openness}**、节律 **${intent.rhythmicity}**）和用户边界确定：灯光 ${parameters.light.color} / ${parameters.light.brightness}，风力 ${parameters.wind.motor_min}–${parameters.wind.motor_max}，声音 ${parameters.sound.track || '关闭'} / ${Math.round(parameters.sound.volume * 255)}。`
-    : `Hardware parameters are not freely generated by the model. Code maps sensory intent (load **${intent.sensory_load}**, openness **${intent.openness}**, rhythmicity **${intent.rhythmicity}**) inside user bounds: light ${parameters.light.color} / ${parameters.light.brightness}, airflow ${parameters.wind.motor_min}–${parameters.wind.motor_max}, sound ${parameters.sound.track || 'off'} / ${Math.round(parameters.sound.volume * 255)}.`;
+    ? `硬件参数不是由模型自由生成。代码选定预设 **${intent.presetLabel}**（场景族 ${intent.scene_family}），并把预设单元的参数带映射进用户边界：灯光 ${parameters.light.color} / ${parameters.light.brightness}，风力 ${parameters.wind.motor_min}–${parameters.wind.motor_max}，声音 ${parameters.sound.track || '关闭'} / ${Math.round(parameters.sound.volume * 255)}。`
+    : `Hardware parameters are not freely generated by the model. Code selected preset **${intent.presetLabel}** (scene family ${intent.scene_family}) and copied that preset cell's parameter bands into the user's bounds: light ${parameters.light.color} / ${parameters.light.brightness}, airflow ${parameters.wind.motor_min}–${parameters.wind.motor_max}, sound ${parameters.sound.track || 'off'} / ${Math.round(parameters.sound.volume * 255)}.`;
 
   return {
     data_analysis: `${narrativeText}${selfReportText}${physiologyText}`,
@@ -1212,12 +1159,8 @@ const buildExplanation = (request, narrative, physiology, fusion, intent, parame
 
 const buildMappingTrace = (request, physiology, fusion, intent, parameters, appliedConstraints) => {
   const isZh = request.language === 'zh';
-  const derivation = ['sensory_load', 'openness', 'rhythmicity', 'palette_position']
-    .map((field) => {
-      const item = intent.derivation?.[field];
-      if (!item || item.level === 'unspecified') return `${field}=default(${intent[field]})`;
-      return `${field}=${item.level}→${item.value} [“${item.evidence}”]`;
-    }).join('; ');
+  const presetEvidence = intent.derivation?.preset?.evidence || '';
+  const presetEvidenceIds = intent.preset?.evidence_ids || [];
   return isZh ? {
     input_basis: request.inputMode === 'context_only'
       ? `仅使用可在用户叙述中逐字核对的证据${request.selfReport ? '与用户直接填写的 SAM 维度自评' : ''}。`
@@ -1227,14 +1170,16 @@ const buildMappingTrace = (request, physiology, fusion, intent, parameters, appl
       ? `基线 ${physiology.baseline.sampleCount} 间期 / ${physiology.baseline.durationSeconds} 秒（${physiology.baseline.windowCount} 窗）；反思 ${physiology.current.sampleCount} 间期 / ${physiology.current.durationSeconds} 秒（${physiology.current.windowCount} 窗）；${physiology.phases?.settling ? `舒缓 ${physiology.phases.settling.sampleCount} 间期 / ${physiology.phases.settling.durationSeconds} 秒（${physiology.phases.settling.windowCount} 窗）；` : ''}质量 ${physiology.quality}。物理量仅本地计算，未用于硬件参数。`
       : '本模式不适用。',
     fusion_rule: `显式规则得到 ${fusion.status}；用户自述优先，冲突不自动裁决。`,
-    sensory_intent_rule: `类别通过固定表转换为数值：${derivation}。`,
+    sensory_intent_rule: presetEvidence
+      ? `根据可核对的原文片段「${presetEvidence}」选定预设 ${intent.presetId}（场景族 ${intent.scene_family}）；参数直接复制自该预设单元。`
+      : `未找到支持任一预设的原文片段，回退到默认预设 ${intent.presetId}（场景族 ${intent.scene_family}）；参数复制自默认单元。`,
     light_rule: `版本化公式产生颜色 ${parameters.light.color}、亮度 ${parameters.light.brightness}，并受用户范围约束。`,
     wind_rule: `版本化公式产生风力 ${parameters.wind.motor_min}–${parameters.wind.motor_max}，周期与灯光同步。`,
     sound_rule: `声音从本地白名单按 sound_character=${intent.sound_character} 确定性选择。`,
     evidence_ids: [...new Set([
       ...(physiology?.evidenceIds || []),
       ...(request.selfReport ? [request.selfReport.evidenceId] : []),
-      ...evidenceBase.sensory_mapping.evidence_ids,
+      ...presetEvidenceIds,
       'LLM-EXPLANATION-2023',
     ])],
     applied_constraints: appliedConstraints,
@@ -1247,14 +1192,16 @@ const buildMappingTrace = (request, physiology, fusion, intent, parameters, appl
       ? `Baseline: ${physiology.baseline.sampleCount} intervals / ${physiology.baseline.durationSeconds}s (${physiology.baseline.windowCount} windows); reflection: ${physiology.current.sampleCount} intervals / ${physiology.current.durationSeconds}s (${physiology.current.windowCount} windows); ${physiology.phases?.settling ? `settling: ${physiology.phases.settling.sampleCount} intervals / ${physiology.phases.settling.durationSeconds}s (${physiology.phases.settling.windowCount} windows); ` : ''}quality: ${physiology.quality}. Physiology is computed locally only and is not used for any hardware parameter.`
       : 'Not applicable in this mode.',
     fusion_rule: `Explicit rules returned ${fusion.status}; self-report has priority and conflicts are not automatically resolved.`,
-    sensory_intent_rule: `Categories were converted through a fixed table: ${derivation}.`,
+    sensory_intent_rule: presetEvidence
+      ? `Preset ${intent.presetId} selected from grounded span 「${presetEvidence}」 (scene family ${intent.scene_family}); parameters copied from the preset cell.`
+      : `No span supported a preset, so the default preset ${intent.presetId} was used (scene family ${intent.scene_family}); parameters copied from the default cell.`,
     light_rule: `The versioned formula produced ${parameters.light.color} at brightness ${parameters.light.brightness}, bounded by user limits.`,
     wind_rule: `The versioned formula produced airflow ${parameters.wind.motor_min}–${parameters.wind.motor_max}, synchronized with light.`,
     sound_rule: `Sound was selected deterministically from the local allowlist for sound_character=${intent.sound_character}.`,
     evidence_ids: [...new Set([
       ...(physiology?.evidenceIds || []),
       ...(request.selfReport ? [request.selfReport.evidenceId] : []),
-      ...evidenceBase.sensory_mapping.evidence_ids,
+      ...presetEvidenceIds,
       'LLM-EXPLANATION-2023',
     ])],
     applied_constraints: appliedConstraints,
@@ -1263,6 +1210,9 @@ const buildMappingTrace = (request, physiology, fusion, intent, parameters, appl
 
 export const buildAnalysisPrompt = (request) => {
   const explanationLanguage = request.language === 'zh' ? 'Simplified Chinese' : 'English';
+  const presetList = PRESET_IDS
+    .map((id) => `      - ${id}: ${PRESETS[id].label_en}${id === DEFAULT_PRESET_ID ? ' (default fallback)' : ''}`)
+    .join('\n');
   // Present the 困境二 guided-reflection narrative as labeled sub-fields when the
   // structured narrative is available; otherwise fall back to the single blob so
   // older callers (and back-compat sessions) still work.
@@ -1295,11 +1245,13 @@ export const buildAnalysisPrompt = (request) => {
     1. Include an emotion only when the user explicitly names or unambiguously states it. Copy a short verbatim evidence span.
     2. Set self_reported_activation to low/moderate/high only when a verbatim span supports it; otherwise use unclear and leave activation_evidence empty.
     3. Every support need must have a verbatim support_evidence span; otherwise leave both strings empty.
-    4. Every non-unspecified sensory_load_level, openness_level, rhythmicity_level, palette_position_level, and sound_character must have a short verbatim evidence span. Otherwise return unspecified (or minimal for sound_character) with an empty evidence field.
+    4. Classify the atmosphere the user EXPLICITLY asked for into exactly one preset id from this closed set:
+${presetList}
+       Put the chosen id in "preset" and a short VERBATIM span from the user's text in "preset_evidence". Do NOT output any numbers, levels, or hardware values. If no verbatim span supports a specific preset, return "${DEFAULT_PRESET_ID}" with an empty "preset_evidence".
     5. Every avoid item must contain a value and a verbatim evidence span. Do not infer avoidances.
     6. requested_color and requested_track are allowed only for explicit user requests. Include the exact evidence span. Return requested_color as a six-digit hex translation of the named color, or null.
-    7. These categories describe the atmosphere the user explicitly asked for, not a diagnosis. Do not invent continuous scores; code converts grounded categories to fixed values.
-    8. Explicit current feedback overrides older instructions. If no request is given, return unspecified categories rather than inferring from physiology or an emotion stereotype.
+    7. The preset describes the atmosphere the user explicitly asked for, not a diagnosis. Do not invent continuous scores; code copies the chosen preset's bounded parameter cell.
+    8. Explicit current feedback overrides older instructions. If no request is given, return the default preset id rather than inferring one from physiology or an emotion stereotype.
     9. Labels and short semantic fields must be in ${explanationLanguage}; JSON keys and enum values remain unchanged.
 
     Return pure JSON matching the schema.

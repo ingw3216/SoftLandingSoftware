@@ -1,10 +1,10 @@
 {
-  "version": "softlanding-evidence-v1.0.0",
-  "updated": "2026-08-07",
+  "version": "softlanding-evidence-v1.1.0",
+  "updated": "2026-08-13",
   "epistemic_posture": {
     "physiology": "PPG-derived pulse-rate variability is descriptive, contextual evidence. It is not an emotion detector and is never used alone to label an emotion.",
     "narrative": "Only emotions and needs explicitly stated by the user may be represented as such. Model-added emotion labels are prohibited.",
-    "mapping": "Crossmodal findings are weak design priors. Explicit user preferences and hardware constraints have higher priority.",
+    "mapping": "The model classifies the atmosphere the user explicitly asked for into one closed-enum preset; parameters are copied from that preset's bounded cell. Explicit user preferences and hardware constraints have higher priority.",
     "explanation": "User-facing explanations are assembled from the recorded decision trace, not generated as free-form post-hoc rationales."
   },
   "physiology_policy": {
@@ -49,47 +49,68 @@
     ]
   },
   "sensory_mapping": {
-    "categorical_intent_values": {
-      "low": 20,
-      "moderate": 50,
-      "high": 80
-    },
-    "categorical_palette_values": {
-      "start": 0,
-      "middle": 50,
-      "end": 100
-    },
-    "brightness_fraction": {
-      "minimum": 0.25,
-      "maximum": 0.75,
-      "input": "sensory_load"
-    },
-    "airflow_center_fraction": {
-      "minimum": 0.25,
-      "maximum": 0.7,
-      "input": "openness"
-    },
-    "airflow_span_fraction": {
-      "minimum": 0.1,
-      "maximum": 0.35,
-      "input": "rhythmicity"
-    },
-    "sound_volume_fraction": {
-      "minimum": 0.2,
-      "maximum": 0.65,
-      "input": "sensory_load"
-    },
-    "playback_speed": {
-      "minimum": 0.85,
-      "maximum": 1.05,
-      "input": "rhythmicity"
-    },
-    "default_intent": {
-      "sensory_load": 35,
-      "openness": 50,
-      "rhythmicity": 30,
-      "palette_position": 50,
-      "sound_character": "minimal"
+    "default_preset": "soft_neutral_default",
+    "presets": {
+      "warm_dim_cocoon": {
+        "label_zh": "温暖昏暗茧房",
+        "label_en": "warm & dim cocoon",
+        "scene_family": "refuge",
+        "color_proxy_hex": "#E8641E",
+        "brightness_band": { "min": 0.15, "max": 0.35 },
+        "airflow_center_fraction": 0.20,
+        "airflow_span_fraction": 0.10,
+        "volume_band": { "min": 0.20, "max": 0.40 },
+        "playback_speed": 0.90,
+        "sound_character": "quiet_nature",
+        "evidence_ids": ["LIGHT-NONALERTING-2025", "ART-1995", "BIOPHILIC-2014"],
+        "rationale_effect": "低melanopic、非警觉光 + 低音量自然声，降唤起（非主动镇静，而是避免升警觉）",
+        "rationale_scene": "Refuge/庇护原型（Browning 2014; Appleton 1975）"
+      },
+      "cool_calm_water": {
+        "label_zh": "清凉平静水域",
+        "label_en": "cool calm water",
+        "scene_family": "water",
+        "color_proxy_hex": "#6FB7C9",
+        "brightness_band": { "min": 0.25, "max": 0.45 },
+        "airflow_center_fraction": 0.35,
+        "airflow_span_fraction": 0.15,
+        "volume_band": { "min": 0.30, "max": 0.50 },
+        "playback_speed": 0.90,
+        "sound_character": "water",
+        "evidence_ids": ["SOUND-NATURE-2021", "SRT-1991", "BIOPHILIC-2014", "TYPOLOGY-2010"],
+        "rationale_effect": "自然水声助副交感恢复（Buxton 2021），慢速纹理",
+        "rationale_scene": "Presence of Water 原型 + 实证滨水类（Korpela 2010）"
+      },
+      "open_bright_meadow": {
+        "label_zh": "开阔明亮草地",
+        "label_en": "open & bright meadow",
+        "scene_family": "prospect",
+        "color_proxy_hex": "#FFE3A8",
+        "brightness_band": { "min": 0.45, "max": 0.65 },
+        "airflow_center_fraction": 0.60,
+        "airflow_span_fraction": 0.25,
+        "volume_band": { "min": 0.30, "max": 0.50 },
+        "playback_speed": 0.95,
+        "sound_character": "quiet_nature",
+        "evidence_ids": ["SOUND-NATURE-2021", "SRT-1991", "BIOPHILIC-2014", "TYPOLOGY-2010"],
+        "rationale_effect": "自然声助恢复；更亮=升唤起的诚实权衡（Siraji 2025）",
+        "rationale_scene": "Prospect/开阔原型 + 实证managed-nature类"
+      },
+      "soft_neutral_default": {
+        "label_zh": "柔和中性（默认）",
+        "label_en": "soft neutral (default)",
+        "scene_family": "neutral",
+        "color_proxy_hex": "#BFC6C9",
+        "brightness_band": { "min": 0.30, "max": 0.45 },
+        "airflow_center_fraction": 0.30,
+        "airflow_span_fraction": 0.12,
+        "volume_band": { "min": 0.25, "max": 0.40 },
+        "playback_speed": 0.90,
+        "sound_character": "minimal",
+        "evidence_ids": [],
+        "rationale_effect": "保守回退，最小唤起，无疗效声明",
+        "rationale_scene": "非承诺基线"
+      }
     },
     "sound_character_priority": {
       "quiet_nature": ["forest_ambient.mp3", "ocean_waves.mp3", "tide.mp3"],
@@ -100,12 +121,7 @@
       "minimal": ["soft_bell.mp3", "singing_bowl.mp3", "forest_ambient.mp3"],
       "none": []
     },
-    "evidence_ids": [
-      "COLOR-CULTURE-2020",
-      "MUSIC-COLOR-2013",
-      "COLOR-MUSIC-2015"
-    ],
-    "note": "Numeric mappings are bounded prototype parameters to be preregistered and empirically evaluated. The cited studies motivate cautious crossmodal priors, not universal actuator recipes."
+    "note": "Presets are a small, closed set of evidence-anchored parameter cells. A preset is accepted only when its preset_evidence is a verbatim span in user-authored text; otherwise the default preset is used. Parameter bands are bounded prototype values (axis A) to be preregistered and empirically evaluated; scene_family (axis B) records the environmental-psychology archetype. The cited studies motivate cautious, non-therapeutic design priors, not universal actuator recipes."
   },
   "evidence_catalog": [
     {
@@ -143,25 +159,52 @@
       "supports": "Low-burden dimensional self-report of affective experience. The application's 1–7 sliders are a study-specific adaptation and must not be reported as the original nine-point SAM format."
     },
     {
-      "id": "COLOR-CULTURE-2020",
-      "citation": "Jonauskaite et al. (2020). Universal Patterns in Color-Emotion Associations Are Further Shaped by Linguistic and Geographic Proximity.",
-      "doi": "10.1177/0956797620948810",
-      "url": "https://doi.org/10.1177/0956797620948810",
-      "supports": "Color-emotion associations show shared patterns and systematic cultural variation; personalization must override generic priors."
+      "id": "LIGHT-NONALERTING-2025",
+      "citation": "Siraji et al. (2025). Melanopic illuminance and the non-visual alerting response; plus Brown, Brainard, Cajochen, et al. (2022). Recommendations for daytime, evening, and nighttime indoor light exposure to best support physiology, sleep, and wakefulness in healthy adults. PLOS Biology.",
+      "doi": "10.1080/15502724.2025.2493669",
+      "url": "https://doi.org/10.1080/15502724.2025.2493669",
+      "supports": "Low-melanopic, non-alerting light is a cautious prior for lowering rather than raising arousal; a second reference (Brown et al. 2022, PLOS Biology, DOI 10.1371/journal.pbio.3001571) frames evening light recommendations. Dimmer, warmer light is treated as avoiding an alerting response, not as active sedation."
     },
     {
-      "id": "MUSIC-COLOR-2013",
-      "citation": "Palmer, Schloss, Xu, & Prado-León (2013). Music–color associations are mediated by emotion.",
-      "doi": "10.1073/pnas.1212562110",
-      "url": "https://doi.org/10.1073/pnas.1212562110",
-      "supports": "Emotion can mediate music-color correspondences without implying a universal one-to-one mapping."
+      "id": "SOUND-NATURE-2021",
+      "citation": "Buxton, Pearson, Orians, et al. (2021). A synthesis of health benefits of natural sounds and their distribution in national parks. PNAS 118(14):e2013097118; plus Alvarsson, Wiens, & Nilsson (2010). Stress recovery during exposure to nature sound and environmental noise. IJERPH.",
+      "doi": "10.1073/pnas.2013097118",
+      "url": "https://doi.org/10.1073/pnas.2013097118",
+      "supports": "Natural sounds (especially water) are associated with stress reduction and parasympathetic recovery; a second reference (Alvarsson et al. 2010, IJERPH, DOI 10.3390/ijerph7031036) reports faster autonomic recovery under nature sound than noise."
     },
     {
-      "id": "COLOR-MUSIC-2015",
-      "citation": "Lindborg & Friberg (2015). Colour Association with Music Is Mediated by Emotion.",
-      "doi": "10.1371/journal.pone.0144013",
-      "url": "https://doi.org/10.1371/journal.pone.0144013",
-      "supports": "Empirical crossmodal association evidence and the relevance of participant judgments."
+      "id": "BREATH-SPB-2024",
+      "citation": "Shao, Man, & Lee (2024). The effect of slow-paced breathing on cardiovascular and emotion functions. Mindfulness; plus Laborde et al. (2022). Effects of voluntary slow breathing on heart rate and heart rate variability. Psychophysiology 59(1):e13952.",
+      "doi": "10.1007/s12671-023-02294-2",
+      "url": "https://doi.org/10.1007/s12671-023-02294-2",
+      "supports": "Slow-paced breathing (~0.1 Hz) is associated with increased vagally mediated HRV; a second reference (Laborde et al. 2022, Psychophysiology, DOI 10.1111/psyp.13952) summarizes effects on HR and HRV. Catalog-only for R1; breathing pacing is R3/physiology scope."
+    },
+    {
+      "id": "ART-1995",
+      "citation": "Kaplan (1995). The restorative benefits of nature: Toward an integrative framework. Journal of Environmental Psychology 15(3):169-182.",
+      "doi": "10.1016/0272-4944(95)90001-2",
+      "url": "https://doi.org/10.1016/0272-4944(95)90001-2",
+      "supports": "Attention Restoration Theory: restorative environments (being away, soft fascination, extent, compatibility) motivate refuge-like, low-demand ambiences."
+    },
+    {
+      "id": "SRT-1991",
+      "citation": "Ulrich, Simons, Losito, et al. (1991). Stress recovery during exposure to natural and urban environments. Journal of Environmental Psychology 11(3):201-230.",
+      "doi": "10.1016/S0272-4944(05)80184-7",
+      "url": "https://doi.org/10.1016/S0272-4944(05)80184-7",
+      "supports": "Psychoevolutionary Stress Recovery Theory: natural (especially water and vegetated) scenes support faster stress recovery than urban scenes."
+    },
+    {
+      "id": "BIOPHILIC-2014",
+      "citation": "Browning, Ryan, & Clancy (2014). 14 Patterns of Biophilic Design. Terrapin Bright Green.",
+      "url": "https://www.terrapinbrightgreen.com/reports/14-patterns/",
+      "supports": "Design patterns including Prospect, Refuge, and Presence of Water that ground the scene_family archetypes used by the presets."
+    },
+    {
+      "id": "TYPOLOGY-2010",
+      "citation": "Korpela, Ylén, Tyrväinen, & Silvennoinen (2010). Favorite green, waterside and urban environments, restorative experiences and perceived health. Health Promotion International 25(2):200-209.",
+      "doi": "10.1093/heapro/daq007",
+      "url": "https://doi.org/10.1093/heapro/daq007",
+      "supports": "Empirical typology of favourite restorative places (green, waterside, urban) linking waterside/managed-nature settings to restorative experience."
     },
     {
       "id": "LLM-EXPLANATION-2023",

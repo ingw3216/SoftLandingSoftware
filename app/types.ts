@@ -224,25 +224,52 @@ export interface EvidenceFusion {
   requiresUserConfirmation: boolean;
 }
 
+export type SceneFamily = 'refuge' | 'water' | 'prospect' | 'neutral';
+export type SoundCharacter =
+  'quiet_nature' | 'water' | 'forest' | 'warm_fire' | 'tonal' | 'minimal' | 'none';
+
+// R1: a small, closed set of evidence-anchored parameter cells. The LLM
+// classifies the requested atmosphere into one preset id; code copies this cell.
+// scene_family is axis B (environmental-psychology archetype); the parameter
+// bands are axis A (bounded actuator ranges lerped into the user's hard bounds).
+export interface SensoryPreset {
+  label_zh: string;
+  label_en: string;
+  scene_family: SceneFamily;
+  color_proxy_hex: string;
+  brightness_band: { min: number; max: number };
+  airflow_center_fraction: number;
+  airflow_span_fraction: number;
+  volume_band: { min: number; max: number };
+  playback_speed: number;
+  sound_character: SoundCharacter;
+  evidence_ids: string[];
+  rationale_effect: string;
+  rationale_scene: string;
+}
+
 export interface SensoryIntent {
-  sensory_load: number;
-  openness: number;
-  rhythmicity: number;
-  palette_position: number;
-  sound_character: 'quiet_nature' | 'water' | 'forest' | 'warm_fire' | 'tonal' | 'minimal' | 'none';
+  // Preset-based shape (R1).
+  presetId: string;
+  presetLabel: string;
+  preset: SensoryPreset;
+  scene_family: SceneFamily;
+  sound_character: SoundCharacter;
   requested_color: string | null;
   requested_color_evidence: string;
   requested_track: string;
   requested_track_evidence: string;
   avoid: string[];
   derivation: {
-    sensory_load: { value: number; level: 'low' | 'moderate' | 'high' | 'unspecified'; evidence: string };
-    openness: { value: number; level: 'low' | 'moderate' | 'high' | 'unspecified'; evidence: string };
-    rhythmicity: { value: number; level: 'low' | 'moderate' | 'high' | 'unspecified'; evidence: string };
-    palette_position: { value: number; level: 'start' | 'middle' | 'end' | 'unspecified'; evidence: string };
-    sound_character: { level: string; evidence: string };
+    preset: { id: string; evidence: string; grounded: boolean };
     avoid: Array<{ value: string; evidence: string }>;
   };
+  // Back-compat: old saved sessions may carry the pre-R1 numeric knobs. These are
+  // read-only and not emitted by new analyses.
+  sensory_load?: number;
+  openness?: number;
+  rhythmicity?: number;
+  palette_position?: number;
 }
 
 export interface AiResponse {

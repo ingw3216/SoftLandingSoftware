@@ -63,16 +63,8 @@ const rawExtraction = {
     uncertainty: 'low',
   },
   sensory_intent: {
-    sensory_load_level: 'low',
-    sensory_load_evidence: 'quiet',
-    openness_level: 'high',
-    openness_evidence: 'forest ambience',
-    rhythmicity_level: 'low',
-    rhythmicity_evidence: 'quiet',
-    palette_position_level: 'unspecified',
-    palette_position_evidence: '',
-    sound_character: 'forest',
-    sound_character_evidence: 'forest ambience',
+    preset: 'warm_dim_cocoon',
+    preset_evidence: 'quiet forest ambience',
     requested_color: '#0000FF',
     requested_color_evidence: 'blue light',
     requested_track: 'forest_ambient.mp3',
@@ -147,14 +139,66 @@ test('ungrounded emotion, activation, color, and track claims are removed', () =
   assert.ok(normalized.warnings.includes('ungrounded_emotion_removed'));
 });
 
-test('grounded categorical intent is converted to fixed versioned values', () => {
+test('a grounded wish selects the requested preset and copies its cell', () => {
   const request = __testables.validateRequest(baseRequest('context_only'));
   const normalized = __testables.normalizeModelOutput(rawExtraction, request);
-  assert.equal(normalized.sensoryIntent.sensory_load, 20);
-  assert.equal(normalized.sensoryIntent.openness, 80);
-  assert.equal(normalized.sensoryIntent.rhythmicity, 20);
-  assert.equal(normalized.sensoryIntent.palette_position, 50);
-  assert.equal(normalized.sensoryIntent.derivation.openness.evidence, 'forest ambience');
+  assert.equal(normalized.sensoryIntent.presetId, 'warm_dim_cocoon');
+  assert.equal(normalized.sensoryIntent.scene_family, 'refuge');
+  assert.equal(normalized.sensoryIntent.sound_character, 'quiet_nature');
+  assert.equal(normalized.sensoryIntent.derivation.preset.grounded, true);
+  assert.equal(normalized.sensoryIntent.derivation.preset.evidence, 'quiet forest ambience');
+  // The copied cell is the exact evidence-base preset (bounded parameter bands).
+  assert.equal(
+    normalized.sensoryIntent.preset,
+    __testables.evidenceBase.sensory_mapping.presets.warm_dim_cocoon,
+  );
+});
+
+test('grounded preset maps into user hardware bounds', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const { parameters } = __testables.mapSensoryIntent(
+    __testables.normalizeModelOutput(rawExtraction, request).sensoryIntent,
+    request,
+  );
+  assert.ok(parameters.light.brightness >= preferences.minBrightness);
+  assert.ok(parameters.light.brightness <= preferences.maxBrightness);
+  assert.ok(parameters.wind.motor_min >= preferences.minMotorSpeed);
+  assert.ok(parameters.wind.motor_max <= preferences.maxMotorSpeed);
+  assert.ok(parameters.sound.volume >= preferences.minVolume / 255);
+  assert.ok(parameters.sound.volume <= preferences.maxVolume / 255);
+  // playback_speed is copied verbatim from the preset cell.
+  assert.equal(parameters.sound.playback_speed, 0.9);
+});
+
+test('an ungrounded preset span falls back to the default preset with a warning', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const ungrounded = structuredClone(rawExtraction);
+  ungrounded.sensory_intent.preset = 'open_bright_meadow';
+  ungrounded.sensory_intent.preset_evidence = 'a wide sunny savanna';
+  const normalized = __testables.normalizeModelOutput(ungrounded, request);
+  assert.equal(normalized.sensoryIntent.presetId, 'soft_neutral_default');
+  assert.equal(normalized.sensoryIntent.scene_family, 'neutral');
+  assert.equal(normalized.sensoryIntent.derivation.preset.grounded, false);
+  assert.ok(normalized.warnings.includes('ungrounded_preset_defaulted'));
+});
+
+test('an absent or legacy numeric intent maps to the default preset without crashing', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const absent = structuredClone(rawExtraction);
+  delete absent.sensory_intent.preset;
+  delete absent.sensory_intent.preset_evidence;
+  const normalizedAbsent = __testables.normalizeModelOutput(absent, request);
+  assert.equal(normalizedAbsent.sensoryIntent.presetId, 'soft_neutral_default');
+  assert.ok(!normalizedAbsent.warnings.includes('ungrounded_preset_defaulted'));
+
+  // Old pre-R1 numeric-shaped extraction: no `preset` key, only stale knobs.
+  const legacy = structuredClone(rawExtraction);
+  delete legacy.sensory_intent.preset;
+  delete legacy.sensory_intent.preset_evidence;
+  legacy.sensory_intent.sensory_load_level = 'low';
+  legacy.sensory_intent.openness_level = 'high';
+  const normalizedLegacy = __testables.normalizeModelOutput(legacy, request);
+  assert.equal(normalizedLegacy.sensoryIntent.presetId, 'soft_neutral_default');
 });
 
 test('physiology is recomputed from IBI and reported as a within-subject change only', () => {
