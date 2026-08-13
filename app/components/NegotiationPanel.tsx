@@ -93,13 +93,13 @@ const NegotiationPanel: React.FC<NegotiationPanelProps> = ({
       </div>
 
       <div className="mb-10 flex flex-col space-y-10">
-        {/* 1. More Thoughts — placed first so the user can speak before adjusting controls. */}
+        {/* 1. PRIMARY control (R4): the free-text "desired settling environment" wish box. */}
         <section className="space-y-4">
-          <h3 className="pl-1 text-sm font-extrabold uppercase tracking-widest text-stone-500">{txt.negMore}</h3>
-          <div className="relative rounded-3xl border border-stone-200 bg-stone-50 p-3 shadow-inner">
+          <h3 className="pl-1 text-sm font-extrabold uppercase tracking-widest text-indigo-500">{txt.desiredEnvLabel}</h3>
+          <div className="relative rounded-3xl border border-indigo-200 bg-indigo-50/40 p-3 shadow-inner">
             <textarea
-              className="min-h-[120px] w-full resize-none rounded-2xl border-none bg-white p-5 text-base leading-relaxed text-stone-700 focus:ring-0"
-              placeholder={txt.negFeedbackPlaceholder}
+              className="min-h-[140px] w-full resize-none rounded-2xl border-none bg-white p-5 text-base leading-relaxed text-stone-700 focus:ring-0"
+              placeholder={txt.desiredEnvPlaceholder}
               value={feedback}
               onChange={(event) => handleFeedbackChange(event.target.value)}
             />
@@ -111,10 +111,10 @@ const NegotiationPanel: React.FC<NegotiationPanelProps> = ({
           </div>
         </section>
 
-        {/* 2. Environmental Comfort — each modality has its own bounded range. */}
-        <section className="space-y-4">
-          <h3 className="pl-1 text-sm font-extrabold uppercase tracking-widest text-emerald-500">{txt.negOut}</h3>
-          <div className="space-y-8 rounded-3xl border border-emerald-100 bg-emerald-50/50 p-8">
+        {/* 2. Advanced (R4): manual sliders/gradient/breath demoted into a collapsed disclosure. */}
+        <details className="group space-y-4 rounded-3xl border border-stone-200 bg-white/70 p-2">
+          <summary className="cursor-pointer rounded-2xl px-4 py-3 text-sm font-extrabold uppercase tracking-widest text-stone-500 transition-colors hover:bg-stone-50">{txt.advancedLabel}</summary>
+          <div className="mt-4 space-y-8 rounded-3xl border border-emerald-100 bg-emerald-50/50 p-8">
             <div className="grid grid-cols-1 items-stretch gap-6 xl:grid-cols-3">
               <div className="flex h-full flex-col space-y-5 rounded-2xl border border-amber-100 bg-white/80 p-6 shadow-sm">
                 <label className="flex cursor-pointer items-center gap-3 select-none">
@@ -185,15 +185,21 @@ const NegotiationPanel: React.FC<NegotiationPanelProps> = ({
             />
 
             <div className="border-t border-emerald-200/60 pt-6">
-              <div className="flex justify-between text-sm font-bold text-stone-600">
+              {/* R3 breath override toggle now lives inside the advanced section. */}
+              <label className="flex cursor-pointer items-center gap-3 select-none">
+                <input type="checkbox" className="h-5 w-5 rounded-md accent-emerald-500" checked={preferences.breathOverride === true} onChange={(event) => updatePrefs({ breathOverride: event.target.checked })} />
+                <span className="text-sm font-bold text-stone-600">{txt.breathOverride}</span>
+              </label>
+              <p className="mt-1 pl-8 text-xs font-medium text-emerald-600/80">{txt.breathOverrideHelp}</p>
+              <div className="mt-4 flex justify-between text-sm font-bold text-stone-600">
                 <span>{txt.breathCycle}</span>
                 <span className="rounded-lg border border-emerald-100 bg-white px-3 py-1 font-mono text-stone-800 shadow-sm">{preferences.preferredBreathCycle}s</span>
               </div>
-              <input type="range" min="2" max="12" step="0.5" className="mt-3 h-3 w-full cursor-pointer appearance-none rounded-lg bg-emerald-200/50 accent-emerald-500" value={preferences.preferredBreathCycle} onChange={(event) => updatePrefs({ preferredBreathCycle: parseFloat(event.target.value) })} />
+              <input type="range" min="2" max="12" step="0.5" disabled={preferences.breathOverride !== true} className={`mt-3 h-3 w-full appearance-none rounded-lg bg-emerald-200/50 accent-emerald-500 ${preferences.breathOverride === true ? 'cursor-pointer' : 'cursor-not-allowed opacity-40'}`} value={preferences.preferredBreathCycle} onChange={(event) => updatePrefs({ preferredBreathCycle: parseFloat(event.target.value) })} />
               <p className="mt-2 text-right text-xs font-medium text-emerald-600/80">{txt.breathCycleHelp}</p>
             </div>
           </div>
-        </section>
+        </details>
 
       </div>
 

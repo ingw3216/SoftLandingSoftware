@@ -127,6 +127,16 @@ export const t = {
     negOut: "2. Environmental Comfort",
     negMore: "1. Co-create experience with AI",
     negFeedbackPlaceholder: "Tell me how you feel, e.g., 'The light is too harsh,' 'Can you make it bluer?' or 'I need more silence'...",
+    // R4: the free-text wish box is now the primary control.
+    desiredEnvLabel: "Describe your desired settling environment",
+    desiredEnvPlaceholder: "In your own words, what would help you settle? e.g., 'a warm dim room with soft rain,' 'calm blue light and ocean waves,' 'please, no sudden changes'...",
+    advancedLabel: "Advanced controls (manual sliders)",
+    // R4: plain-language settling summary card.
+    summaryTitle: "Your settling summary",
+    summaryBodyHeading: "Body state",
+    summaryEnvHeading: "Environment & why",
+    summaryTradeoffHeading: "Trade-offs & substitutions",
+    summaryAuditToggle: "Technical audit (advanced)",
     btnRegen: "Re-generate Output",
     btnRegenerating: "Re-generating...",
     btnConfirm: "Confirm & Save Result",
@@ -272,6 +282,16 @@ export const t = {
     negOut: "2. 具体的环境感受",
     negMore: "1. 与 AI 共创体验",
     negFeedbackPlaceholder: "例如：'刚才的声音让我感到不安'，'灯光能再蓝一点吗？'，'我想要更温暖的氛围'...",
+    // R4：自由描述的"想要的环境"成为主控件。
+    desiredEnvLabel: "描述你想要的放松环境",
+    desiredEnvPlaceholder: "用你自己的话，什么样的环境能让你放松下来？例如：'温暖昏暗的房间配柔和的雨声'，'平静的蓝色灯光和海浪'，'请不要有突然的变化'...",
+    advancedLabel: "高级设置（手动滑块）",
+    // R4：纯文字版落定摘要卡片。
+    summaryTitle: "为你准备的落定摘要",
+    summaryBodyHeading: "身体状态",
+    summaryEnvHeading: "环境与原因",
+    summaryTradeoffHeading: "取舍与替代",
+    summaryAuditToggle: "技术审计信息（高级）",
     btnRegen: "重新生成",
     btnRegenerating: "正在重新生成...",
     btnConfirm: "确认并保存结果",

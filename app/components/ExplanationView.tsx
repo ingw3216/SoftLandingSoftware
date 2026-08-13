@@ -1,5 +1,6 @@
 import React from 'react';
 import { AiResponse, Language } from '../types';
+import { getTexts } from '../utils/translations';
 
 interface ExplanationViewProps {
   result: AiResponse;
@@ -31,6 +32,8 @@ const ExplanationView: React.FC<ExplanationViewProps> = ({
   if (!isVisible) return null;
 
   const zh = language === 'zh';
+  const txt = getTexts(language);
+  const summary = result.settling_summary || null;
   const narrative = result.narrative_state;
   const physiology = result.physiology_state;
   const fusion = result.fusion;
@@ -84,8 +87,48 @@ const ExplanationView: React.FC<ExplanationViewProps> = ({
         </div>
       </div>
 
+      {summary && (
+        <div className="relative z-10 mt-6 rounded-3xl border border-emerald-100 bg-white/85 p-6 shadow-sm">
+          <h3 className="text-xl font-bold tracking-tight text-stone-800">{summary.headline || txt.summaryTitle}</h3>
+
+          {/* Body (身体状态) — ALWAYS rendered from the template (never LLM). */}
+          <div className="mt-5">
+            <p className="text-xs font-extrabold uppercase tracking-widest text-stone-400">{txt.summaryBodyHeading}</p>
+            <p className="mt-2 text-base leading-relaxed text-stone-700">{summary.body}</p>
+            {summary.conflictNote && (
+              <p className="mt-3 rounded-2xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-sm leading-relaxed text-amber-800">
+                {summary.conflictNote}
+              </p>
+            )}
+          </div>
+
+          {/* Environment + tradeoffs: prefer the fluent prose, else the template. */}
+          {summary.fluent ? (
+            <div className="mt-6">
+              <p className="text-xs font-extrabold uppercase tracking-widest text-emerald-500">{txt.summaryEnvHeading}</p>
+              <p className="mt-2 text-base leading-relaxed text-stone-700">{summary.fluent}</p>
+            </div>
+          ) : (
+            <>
+              <div className="mt-6">
+                <p className="text-xs font-extrabold uppercase tracking-widest text-emerald-500">{txt.summaryEnvHeading}</p>
+                <p className="mt-2 text-base leading-relaxed text-stone-700">{summary.environment}</p>
+              </div>
+              {summary.tradeoffs?.length > 0 && (
+                <div className="mt-6">
+                  <p className="text-xs font-extrabold uppercase tracking-widest text-stone-400">{txt.summaryTradeoffHeading}</p>
+                  <ul className="mt-2 list-disc space-y-1 pl-5 text-base leading-relaxed text-stone-700">
+                    {summary.tradeoffs.map((item, index) => <li key={index}>{item}</li>)}
+                  </ul>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
       <details className="relative z-10 mt-6 rounded-2xl border border-stone-200 bg-white/70 p-4 text-sm text-stone-600">
-        <summary className="cursor-pointer font-bold text-stone-700">{zh ? '技术审计信息' : 'Technical audit information'}</summary>
+        <summary className="cursor-pointer font-bold text-stone-700">{txt.summaryAuditToggle}</summary>
         <div className="mt-4 space-y-4 leading-relaxed">
           <div className="rounded-xl bg-stone-100 px-3 py-2 font-mono text-xs">
             fusion status: {fusion?.status || '--'}<br />

@@ -1527,6 +1527,297 @@ const buildMappingTrace = (request, physiology, fusion, intent, parameters, appl
   };
 };
 
+// --- R4: plain-language settling summary ----------------------------------
+//
+// buildSettlingSummary assembles a bilingual, non-technical summary from data
+// ALREADY on the response. It is a pure/deterministic TEMPLATE function.
+//
+// FIREWALL: the `body` (身体状态) sentence is rendered from template only. It is
+// listed in the return shape separately and is NEVER included in `sentences`,
+// which is the only field passed to the optional LLM fluency pass. Physiology
+// therefore never enters any LLM prompt. `body` is also worded to never contain
+// a physiology term (containsPhysiologyReference(body) === false) for the
+// hrv_context cases; the context_only neutral line is a fixed sanctioned string.
+
+// Bucketed, number-free brightness word.
+const describeBrightness = (brightness, isZh) => {
+  const b = Number(brightness) || 0;
+  if (b <= 0) return isZh ? '关闭的' : 'off';
+  if (b < 85) return isZh ? '柔和偏暗的' : 'soft, dim';
+  if (b < 170) return isZh ? '适中的' : 'medium';
+  return isZh ? '明亮的' : 'bright';
+};
+
+// Warm / cool / neutral from the resolved hex, kept plain (no hex shown).
+const describeColor = (hex, isZh) => {
+  const safe = parseHex(hex, '#BFC6C9');
+  const r = Number.parseInt(safe.slice(1, 3), 16);
+  const g = Number.parseInt(safe.slice(3, 5), 16);
+  const b = Number.parseInt(safe.slice(5, 7), 16);
+  if (r > b + 15) return isZh ? '暖色' : 'warm-toned';
+  if (b > r + 15) return isZh ? '冷色' : 'cool-toned';
+  if (g > r + 15 && g > b + 15) return isZh ? '绿色系' : 'green-toned';
+  return isZh ? '中性色' : 'neutral-toned';
+};
+
+// Does the wish imply human/voice/speech content? Narrow keyword scan over the
+// user-authored text and any explicit requested_track.
+const wishImpliesVoice = (request, intent) => {
+  const haystack = [
+    request.context,
+    request.negotiationFeedback,
+    request.narrative?.situate,
+    request.narrative?.naming,
+    request.narrative?.reframe,
+    request.narrative?.meaning,
+    request.narrative?.retell,
+    request.preferences?.userInstructions,
+    intent?.requested_track,
+  ].filter(Boolean).join(' ').toLocaleLowerCase();
+  return /\b(voice|voices|vocal|vocals|speech|speaking|talking|spoken|song|songs|singing|sung|lyrics|whisper|whispering|chant|narration|podcast|human voice)\b/u.test(haystack)
+    || /人声|说话|讲话|对话|语音|嗓音|歌声|唱歌|歌词|低语|旁白|念白/u.test(haystack);
+};
+
+const buildSettlingSummary = (request, response) => {
+  const isZh = request.language === 'zh';
+  const intent = response.sensory_intent || {};
+  const light = response.parameters?.light || {};
+  const sound = response.parameters?.sound || {};
+  const sel = response.sound_selection || {};
+  const fusion = response.fusion || {};
+  const physiology = response.physiology_state || null;
+  const applied = response.mapping_trace?.applied_constraints || [];
+
+  const headline = isZh ? '为你准备的环境' : 'What we set up for you';
+
+  // --- body (身体状态) — TEMPLATE ONLY, never sent to the LLM -----------------
+  let body;
+  let conflictNote;
+  if (request.inputMode === 'context_only' || !physiology) {
+    body = isZh ? '本次未采集生理信号。' : 'No physiological signal was captured this time.';
+  } else {
+    const parts = [];
+    const arousalDir = physiology.contrasts?.arousal?.direction || physiology.change?.direction;
+    const recoveryDir = physiology.contrasts?.recovery?.direction || null;
+    if (arousalDir === 'activation_like') {
+      parts.push(isZh
+        ? '叙述时，你的身体透出一些紧绷、被调动起来的迹象。'
+        : 'While you were reflecting, your body showed some signs of tension and being keyed up.');
+    } else if (arousalDir === 'recovery_like') {
+      parts.push(isZh
+        ? '叙述时，你的身体看起来比较舒展、放松。'
+        : 'While you were reflecting, your body looked fairly relaxed and settled.');
+    } else if (arousalDir === 'stable') {
+      parts.push(isZh
+        ? '叙述时，你的身体状态相对平稳，没有明显起伏。'
+        : 'While you were reflecting, your body stayed fairly steady.');
+    } else {
+      parts.push(isZh
+        ? '这次的身体状态信号比较混合，没有给出清晰方向。'
+        : "The body-state signals this time were mixed and didn't point clearly one way.");
+    }
+    if (recoveryDir === 'recovery_like') {
+      parts.push(isZh
+        ? '在随后的体验里，身体慢慢放松了下来。'
+        : 'During the experience that followed, your body gradually eased.');
+    } else if (recoveryDir === 'activation_like') {
+      parts.push(isZh
+        ? '在随后的体验里，身体还没有明显放松。'
+        : "During the experience that followed, your body hadn't clearly eased yet.");
+    } else if (recoveryDir === 'stable') {
+      parts.push(isZh
+        ? '随后的体验里，身体保持平稳。'
+        : 'During the experience, your body stayed steady.');
+    }
+    if (fusion.status === 'conflicting_evidence') {
+      conflictNote = isZh
+        ? '不过，你所描述的和身体呈现的状态并不完全一致——两者都保留，我们不下结论。'
+        : "That said, what you described and what your body showed don't fully line up — we keep both and draw no conclusion.";
+      parts.push(conflictNote);
+    }
+    body = parts.join(' ');
+  }
+
+  // --- environment (环境 + 为什么) — eligible for fluency --------------------
+  const envClauses = [];
+  const presetLabel = intent.presetLabel || (isZh ? '柔和中性' : 'soft neutral setting');
+  const presetEvidence = intent.derivation?.preset?.evidence || '';
+  if (presetEvidence) {
+    envClauses.push(isZh
+      ? `因为你提到「${presetEvidence}」，我们把整体氛围调成「${presetLabel}」的感觉。`
+      : `Because you mentioned “${presetEvidence},” we set the overall mood to a ${presetLabel}.`);
+  } else {
+    envClauses.push(isZh
+      ? `我们把整体氛围调成「${presetLabel}」。`
+      : `We set the overall mood to a ${presetLabel}.`);
+  }
+
+  const brightnessValue = Number(light.brightness) || 0;
+  if (brightnessValue > 0) {
+    envClauses.push(isZh
+      ? `灯光是${describeBrightness(brightnessValue, true)}${describeColor(light.color, true)}。`
+      : `The light is ${describeBrightness(brightnessValue, false)} and ${describeColor(light.color, false)}.`);
+  }
+
+  const breath = light.breath || {
+    inhaleSec: (Number(light.breath_cycle) || 0) / 2,
+    exhaleSec: (Number(light.breath_cycle) || 0) / 2,
+    cycleSec: Number(light.breath_cycle) || 0,
+  };
+  const slow = (Number(breath.cycleSec) || 0) >= 10;
+  envClauses.push(isZh
+    ? `搭配${slow ? '缓慢的 ' : ''}${breath.inhaleSec} 秒吸 / ${breath.exhaleSec} 秒呼引导。`
+    : `It is paced by a ${slow ? 'slow ' : ''}${breath.inhaleSec}s-inhale / ${breath.exhaleSec}s-exhale breathing guide.`);
+
+  if ((Number(sound.volume) || 0) > 0 && sel.track) {
+    const category = sel.categoryId ? SOUNDSCAPE_BY_ID[sel.categoryId] : null;
+    const categoryLabel = category ? (isZh ? category.label_zh : category.label_en) : sel.track;
+    envClauses.push(isZh
+      ? `声音选了「${categoryLabel}」（${sel.track}）。`
+      : `For sound, we chose ${categoryLabel} (${sel.track}).`);
+  }
+  const environment = envClauses.join(' ');
+
+  // --- tradeoffs (取舍 / 替代) — eligible for fluency ------------------------
+  const tradeoffs = [];
+  const seen = new Set();
+  const pushT = (sentence) => {
+    if (sentence && !seen.has(sentence)) { seen.add(sentence); tradeoffs.push(sentence); }
+  };
+  const needsGenSentence = isZh
+    ? '本地暂无完全贴合的声景，用了最接近的自然声，并已记录待补。'
+    : "We didn't have a perfectly matching soundscape on hand, so we used the closest natural one and noted it for later.";
+  const constraintText = {
+    requested_sound_unavailable_local_fallback_used: isZh
+      ? '你点名的那段声音本地没有，换成了最接近的一段。'
+      : "The exact track you named wasn't available locally, so we used the closest one.",
+    sound_disabled_by_explicit_avoidance: isZh
+      ? '按你的要求关掉了声音。'
+      : 'We turned the sound off, as you asked.',
+    light_disabled_by_explicit_avoidance: isZh
+      ? '按你的要求关掉了灯光。'
+      : 'We turned the light off, as you asked.',
+    airflow_disabled_by_explicit_avoidance: isZh
+      ? '按你的要求关掉了气流。'
+      : 'We turned the airflow off, as you asked.',
+    light_disabled: isZh ? '本次没有启用灯光。' : 'The light was left off this time.',
+    airflow_disabled: isZh ? '本次没有启用气流。' : 'The airflow was left off this time.',
+    sound_disabled: isZh ? '本次没有启用声音。' : 'The sound was left off this time.',
+  };
+  for (const constraint of applied) {
+    if (constraint === 'soundscape_needs_generation') pushT(needsGenSentence);
+    else if (constraintText[constraint]) pushT(constraintText[constraint]);
+    // Internal warnings (ungrounded_*, pacer_*, flash_prohibited) are not surfaced.
+  }
+  if (sel.needsGeneration) pushT(needsGenSentence);
+  // Honest substitution: a voice/speech wish met a nature soundscape. Narrow
+  // wording — intelligible speech recruits attention / is a known distractor.
+  if ((Number(sound.volume) || 0) > 0 && sel.track && wishImpliesVoice(request, intent)) {
+    pushT(isZh
+      ? '你的描述里带一点人声或说话的成分；能听懂的语音会不自觉地抓住注意力，是已知的干扰源，所以这里换成了自然声景。'
+      : 'Your wish hinted at voices or speech; intelligible speech tends to pull attention and is a known distractor, so we used a natural soundscape instead.');
+  }
+
+  // sentences = environment + tradeoff sentences ONLY (body excluded from LLM).
+  const sentences = [environment, ...tradeoffs];
+
+  return {
+    headline,
+    body,
+    environment,
+    tradeoffs,
+    sentences,
+    ...(conflictNote ? { conflictNote } : {}),
+  };
+};
+
+// --- R4: optional LLM fluency pass (environment + tradeoff sentences only) ---
+
+// Extract the numeric tokens (integers/decimals) from a string as a Set.
+const numericTokens = (text) => new Set(String(text || '').match(/\d+(?:\.\d+)?/gu) || []);
+
+// A closed list of emotion words used only by the fluency guard: the rewrite may
+// not introduce an emotion label that was not already in the input.
+const EMOTION_LABELS = [
+  'anxious', 'anxiety', 'angry', 'anger', 'sad', 'sadness', 'happy', 'joy', 'calm',
+  'fear', 'afraid', 'scared', 'stressed', 'stress', 'overwhelmed', 'frustrated',
+  'worried', 'tense', 'relaxed', 'peaceful', 'nervous', 'upset', 'lonely', 'ashamed',
+  'guilty', 'excited', 'tired', 'exhausted',
+  '焦虑', '生气', '愤怒', '难过', '悲伤', '开心', '快乐', '平静', '害怕', '恐惧',
+  '紧张', '压力', '崩溃', '沮丧', '担心', '放松', '安宁', '不安', '孤独', '羞愧',
+  '内疚', '兴奋', '疲惫',
+];
+
+// Post-check guard for the fluency rewrite. ALL must pass, else discard.
+const passesSmoothGuard = (inputText, outputText) => {
+  const output = String(outputText || '').trim();
+  if (!output) return false;
+  const inputLength = String(inputText || '').length;
+  if (output.length < inputLength * 0.5 || output.length > inputLength * 2) return false;
+  const inputNums = numericTokens(inputText);
+  for (const token of numericTokens(output)) {
+    if (!inputNums.has(token)) return false;
+  }
+  if (containsPhysiologyReference(output)) return false;
+  const inputLower = String(inputText || '').toLocaleLowerCase();
+  const outputLower = output.toLocaleLowerCase();
+  for (const label of EMOTION_LABELS) {
+    const needle = label.toLocaleLowerCase();
+    if (outputLower.includes(needle) && !inputLower.includes(needle)) return false;
+  }
+  return true;
+};
+
+const smoothingSystemInstruction = (language) => {
+  const target = language === 'zh' ? 'Simplified Chinese' : 'English';
+  return `Rewrite these sentences into fluent prose in ${target}; you may only reorder/connect; do NOT add or change any number, emotion word, or causal claim; output prose only.`;
+};
+
+// Default prose model call. Reuses the same Gemini / Azure clients as the
+// extraction path but returns free-form prose. Returns '' when no key is set.
+const defaultProseGenerate = async (joined, language) => {
+  if (process.env.GEMINI_API_KEY) {
+    const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+    const geminiModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
+    const response = await ai.models.generateContent({
+      model: geminiModel,
+      contents: `${smoothingSystemInstruction(language)}\n\nSentences:\n${joined}`,
+      config: { temperature: 0 },
+    });
+    return response.text || '';
+  }
+  const azureClient = getAzureClient();
+  if (azureClient) {
+    const azureModel = process.env.AZURE_OPENAI_DEPLOYMENT || 'gpt-5.1';
+    const response = await azureClient.chat.completions.create({
+      model: azureModel,
+      messages: [
+        { role: 'system', content: smoothingSystemInstruction(language) },
+        { role: 'user', content: joined },
+      ],
+      max_completion_tokens: 1024,
+    });
+    return response.choices[0]?.message?.content || '';
+  }
+  return '';
+};
+
+// OPTIONAL, constrained fluency pass over the environment + tradeoff sentences.
+// The body sentence is NEVER passed here. Any failure, empty output, or guard
+// rejection returns null so the UI falls back to the deterministic template.
+export const smoothSettlingSummary = async (sentences, language, generate = defaultProseGenerate) => {
+  try {
+    const list = Array.isArray(sentences) ? sentences.filter(Boolean) : [];
+    if (list.length === 0) return null;
+    const joined = list.join(' ');
+    const output = String(await generate(joined, language) || '').trim();
+    if (!passesSmoothGuard(joined, output)) return null;
+    return output;
+  } catch (error) {
+    return null;
+  }
+};
+
 export const buildAnalysisPrompt = (request) => {
   const explanationLanguage = request.language === 'zh' ? 'Simplified Chinese' : 'English';
   const presetList = PRESET_IDS
@@ -1700,6 +1991,10 @@ export const composeAnalysisResponse = (
     appliedConstraints,
     mapped.soundSelection,
   );
+  // R4: deterministic plain-language settling summary assembled by TEMPLATE from
+  // data already on the response. No LLM call here; the optional fluency pass is
+  // applied later in analyzeStressRequest and never sees the body sentence.
+  response.settling_summary = buildSettlingSummary(request, response);
   return response;
 };
 
@@ -1707,7 +2002,16 @@ export const analyzeStressRequest = async (rawRequest) => {
   const request = validateRequest(rawRequest);
   const prompt = buildAnalysisPrompt(request);
   const generated = await generateModelResponse(prompt);
-  return composeAnalysisResponse(generated.output, request, generated.provenance);
+  const response = composeAnalysisResponse(generated.output, request, generated.provenance);
+  // R4: OPTIONAL fluency pass over the environment + tradeoff sentences only.
+  // The physiology-derived body sentence is never included. On any failure or
+  // guard rejection `fluent` stays unset and the UI shows the template text.
+  const summary = response.settling_summary;
+  if (summary && Array.isArray(summary.sentences) && summary.sentences.length > 0) {
+    const fluent = await smoothSettlingSummary(summary.sentences, request.language);
+    if (fluent) summary.fluent = fluent;
+  }
+  return response;
 };
 
 export const __testables = {
@@ -1726,5 +2030,8 @@ export const __testables = {
   containsPhysiologyReference,
   evidenceIsGrounded,
   interpolateHex,
+  buildSettlingSummary,
+  passesSmoothGuard,
+  smoothSettlingSummary,
   evidenceBase,
 };

@@ -579,6 +579,81 @@ test('disabled modalities produce zero actuator intensity', () => {
   ]);
 });
 
+// --- R4: plain-language settling summary ----------------------------------
+
+test('R4: conflicting-evidence summary carries a conflictNote and a physiology-clean body', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const lowActivation = structuredClone(rawExtraction);
+  lowActivation.narrative_state.self_reported_activation = 'low';
+  lowActivation.narrative_state.activation_evidence = 'quiet';
+  const result = composeAnalysisResponse(lowActivation, request);
+
+  assert.equal(result.fusion.status, 'conflicting_evidence');
+  assert.ok(result.settling_summary);
+  assert.ok(result.settling_summary.conflictNote && result.settling_summary.conflictNote.length > 0);
+  // FIREWALL: the body sentence contains no physiology reference...
+  assert.equal(__testables.containsPhysiologyReference(result.settling_summary.body), false);
+  // ...and is never included in the LLM-eligible sentences.
+  assert.ok(!result.settling_summary.sentences.includes(result.settling_summary.body));
+});
+
+test('R4: a needs-generation or avoidance tradeoff surfaces a plain sentence', () => {
+  const genRequest = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context: 'I picture an open meadow with a soft breeze.',
+    availableSounds: ['forest_ambient.mp3'],
+  });
+  const genResult = composeAnalysisResponse(sceneExtraction('meadow', 'open meadow'), genRequest);
+  assert.equal(genResult.sound_selection.needsGeneration, true);
+  assert.ok(genResult.settling_summary.tradeoffs.length > 0);
+  assert.ok(genResult.settling_summary.tradeoffs.some((sentence) => /closest natural/u.test(sentence)));
+
+  const avoidRequest = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context: 'Show me calm ocean waves but please no sound at all.',
+    availableSounds: ['ocean_waves.mp3'],
+  });
+  const avoided = sceneExtraction('ocean_waves', 'ocean waves');
+  avoided.sensory_intent.avoid = [{ value: 'sound', evidence: 'no sound at all' }];
+  const avoidResult = composeAnalysisResponse(avoided, avoidRequest);
+  assert.ok(avoidResult.settling_summary.tradeoffs.some((sentence) => /turned the sound off/u.test(sentence)));
+});
+
+test('R4: context_only yields the neutral body line with a present summary', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const result = composeAnalysisResponse(rawExtraction, request);
+  assert.ok(result.settling_summary);
+  assert.equal(result.settling_summary.body, 'No physiological signal was captured this time.');
+  assert.equal(result.settling_summary.conflictNote, undefined);
+});
+
+test('R4: the template summary assembly is deterministic', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const first = composeAnalysisResponse(rawExtraction, request).settling_summary;
+  const second = composeAnalysisResponse(rawExtraction, request).settling_summary;
+  assert.equal(first.body, second.body);
+  assert.equal(first.environment, second.environment);
+  assert.deepEqual(first.tradeoffs, second.tradeoffs);
+});
+
+test('R4: the fluency post-check rejects a rewrite that injects a new number', async () => {
+  const sentences = [
+    'We set the overall mood to a warm & dim cocoon.',
+    'It is paced by a slow 4s-inhale / 8s-exhale breathing guide.',
+  ];
+  // Stubbed model output injects a number (99) not present in the input.
+  const injectNumber = async () =>
+    'We set the mood to a warm & dim cocoon, paced by a slow 4s / 8s guide, for 99 minutes.';
+  const rejected = await __testables.smoothSettlingSummary(sentences, 'en', injectNumber);
+  assert.equal(rejected, null);
+
+  // A faithful reorder that reuses only existing numbers passes the guard.
+  const faithfulText =
+    'Paced by a slow 4s-inhale / 8s-exhale breathing guide, we set the overall mood to a warm & dim cocoon.';
+  const accepted = await __testables.smoothSettlingSummary(sentences, 'en', async () => faithfulText);
+  assert.equal(accepted, faithfulText);
+});
+
 test('context-only user-facing explanation values contain no physiology claim', () => {
   const request = __testables.validateRequest(baseRequest('context_only'));
   const result = composeAnalysisResponse(rawExtraction, request);

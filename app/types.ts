@@ -347,6 +347,20 @@ export interface SensoryIntent {
   palette_position?: number;
 }
 
+// R4: a plain-language, bilingual settling summary assembled deterministically
+// by TEMPLATE from data already on the response. `body` (身体状态) is rendered
+// from template only and is NEVER sent to the LLM; only `sentences` (the
+// environment + tradeoff sentences) are eligible for the optional fluency pass.
+export interface SettlingSummary {
+  headline: string;
+  body: string;              // 身体状态 — template only, physiology firewall
+  environment: string;       // 环境 + 为什么
+  tradeoffs: string[];       // 取舍 / 替代
+  sentences: string[];       // environment + tradeoff sentences (LLM-eligible)
+  fluent?: string;           // optional LLM-rewritten env/tradeoff prose
+  conflictNote?: string;     // present on conflicting_evidence
+}
+
 export interface AiResponse {
   policy_version: string;
   prompt_version: string;
@@ -373,6 +387,9 @@ export interface AiResponse {
   sound_query: SoundQuery | null; // Keywords for finding external sound effects
   input_mode: InputMode;
   mapping_trace: MappingTrace;
+  // R4: plain-language settling summary. Optional/null for back-compat with old
+  // saved sessions that predate R4.
+  settling_summary?: SettlingSummary | null;
   // Read-only compatibility for old saved sessions. New analyses do not emit it.
   stress_score?: number;
 }
