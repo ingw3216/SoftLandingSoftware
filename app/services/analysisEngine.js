@@ -1172,7 +1172,78 @@ const selectSoundscape = (
   };
 };
 
-const mapSensoryIntent = (intent, request) => {
+// R3: the within-subject physiology contrast drives ONLY the breathing pacer.
+// It never touches light color/brightness, airflow amplitude, or sound. All the
+// pacer numbers (neutral/slowest split + clamp) come from the evidence base, so
+// nothing here is hardcoded.
+const BREATH_PACER = evidenceBase.sensory_mapping.breath_pacer;
+
+// Build a {inhaleSec, exhaleSec, cycleSec} triple with cycleSec = inhale+exhale,
+// every value clamped to the evidence-base bounds. Kept pure + deterministic.
+const makeBreath = (inhaleSec, exhaleSec) => {
+  const c = BREATH_PACER.clamp;
+  const inhale = clamp(inhaleSec, c.inhaleMin, c.inhaleMax);
+  const exhale = clamp(exhaleSec, c.exhaleMin, c.exhaleMax);
+  const cycleSec = clamp(inhale + exhale, c.cycleMin, c.cycleMax);
+  return { inhaleSec: inhale, exhaleSec: exhale, cycleSec };
+};
+
+const neutralBreath = () => makeBreath(BREATH_PACER.neutral.inhaleSec, BREATH_PACER.neutral.exhaleSec);
+const slowestBreath = () => makeBreath(BREATH_PACER.slowest.inhaleSec, BREATH_PACER.slowest.exhaleSec);
+
+// R3 decision table. physiology.contrasts (produced by analyzePhysiology) drives
+// an ASYMMETRIC inhale/exhale split. Threshold is the shared within-subject z
+// meaningful-change threshold (=1.0). Returns a clamped breath triple.
+//   high-arousal (reflection vs baseline: RMSSD z<=-1 OR HR z>=+1) -> slowest 4/8
+//   recovering   (settling vs reflection: RMSSD z>=+1 AND HR z<=-1) -> HOLD previous
+//   neutral / insufficient / context_only                          -> neutral 4/6
+// When z is null (method 'descriptive_margin') the arousal contrast direction is
+// used instead: activation_like -> slowest, recovery_like -> hold, else neutral.
+const derivePacerFromPhysiology = (physiology, previousBreath) => {
+  const neutral = neutralBreath();
+  const holdOrNeutral = () => (previousBreath
+    ? makeBreath(previousBreath.inhaleSec, previousBreath.exhaleSec)
+    : neutral);
+  const contrasts = physiology?.contrasts;
+  if (!contrasts) return neutral;
+  const threshold = evidenceBase.physiology_policy.within_subject_z.meaningful_change_threshold;
+  const arousal = contrasts.arousal;
+  const recovery = contrasts.recovery;
+
+  // Within-subject z path: the arousal contrast has usable z values.
+  if (arousal && arousal.zLnRmssd !== null && arousal.zHeartRate !== null) {
+    if (arousal.zLnRmssd <= -threshold || arousal.zHeartRate >= threshold) return slowestBreath();
+    if (
+      recovery && recovery.zLnRmssd !== null && recovery.zHeartRate !== null &&
+      recovery.zLnRmssd >= threshold && recovery.zHeartRate <= -threshold
+    ) return holdOrNeutral();
+    return neutral;
+  }
+
+  // Descriptive-margin fallback (z null): use the arousal contrast direction.
+  if (arousal) {
+    if (arousal.direction === 'activation_like') return slowestBreath();
+    if (arousal.direction === 'recovery_like') return holdOrNeutral();
+  }
+  return neutral;
+};
+
+// R3 breath-value precedence. Physiology is the default driver; the manual slider
+// is now an ADVANCED OVERRIDE that only applies when breathOverride === true and
+// then produces a SYMMETRIC split (inhale=exhale=cycle/2). Returns the chosen
+// breath triple plus the applied tag for the trace.
+const resolveBreath = (preferences, pacer) => {
+  const c = BREATH_PACER.clamp;
+  if (preferences.breathOverride === true) {
+    const cycleSec = clamp(preferences.preferredBreathCycle, c.cycleMin, c.cycleMax);
+    const half = cycleSec / 2;
+    return { breath: { inhaleSec: half, exhaleSec: half, cycleSec }, tag: 'pacer_from_user_override' };
+  }
+  if (pacer) return { breath: pacer, tag: 'pacer_from_physiology' };
+  return { breath: neutralBreath(), tag: 'pacer_neutral_default' };
+};
+
+const mapSensoryIntent = (intent, request, pacer = null) => {
   const preferences = request.preferences;
   const applied = [];
   const minBrightness = clamp(preferences.minBrightness, 0, 255);
@@ -1181,7 +1252,12 @@ const mapSensoryIntent = (intent, request) => {
   const maxMotor = clamp(preferences.maxMotorSpeed, minMotor, 255);
   const minVolumeAxis = clamp(preferences.minVolume, 0, 255);
   const maxVolumeAxis = clamp(preferences.maxVolume, minVolumeAxis, 255);
-  const cycle = clamp(preferences.preferredBreathCycle, 2, 12);
+
+  // R3: resolve the breathing pacer. Override (symmetric) > physiology-derived
+  // asymmetric pacer > neutral default. cycle keeps the legacy scalar contract.
+  const { breath, tag: breathTag } = resolveBreath(preferences, pacer);
+  applied.push(breathTag);
+  const cycle = breath.cycleSec;
 
   // R1: parameters are copied from the resolved preset's bounded cell. The
   // preset fractions (already in [0,1]) are lerped into the user's own hard
@@ -1251,12 +1327,15 @@ const mapSensoryIntent = (intent, request) => {
         color,
         brightness,
         effect: preferences.enableLight ? 'breathe' : 'solid',
+        // Legacy scalar kept for back-compat; new asymmetric split on `breath`.
         breath_cycle: cycle,
+        breath: { ...breath },
       },
       wind: {
         motor_max: motorMaximum,
         motor_min: motorMinimum,
         motor_breath_cycle: cycle,
+        breath: { ...breath },
       },
       sound: {
         track,
@@ -1384,6 +1463,23 @@ const buildMappingTrace = (request, physiology, fusion, intent, parameters, appl
   const sel = soundSelection || { categoryId: null, matchQuality: 'default', needsGeneration: false };
   const soundRuleZh = `声音经 R2 检索层从本地曲库确定性选择：类别 ${sel.categoryId || '默认'}、匹配质量 ${sel.matchQuality}${sel.needsGeneration ? '；本地缺该类，已标记待生成、暂用最接近本地音' : ''}。`;
   const soundRuleEn = `Sound was retrieved deterministically from the local library by the R2 layer: category ${sel.categoryId || 'default'}, match quality ${sel.matchQuality}${sel.needsGeneration ? '; no local track for this category, flagged needs-generation and temporarily using the nearest local track' : ''}.`;
+
+  // R3 pacer source wording. The context_only / neutral wording is deliberately
+  // plain so it never trips the containsPhysiologyReference firewall guard; only
+  // the hrv mode may state that the pace responds to the autonomic contrast.
+  const breath = parameters.light?.breath || { inhaleSec: parameters.light?.breath_cycle / 2, exhaleSec: parameters.light?.breath_cycle / 2 };
+  const overrideActive = request.preferences?.breathOverride === true;
+  const physiologyDriven = !overrideActive && Boolean(physiology);
+  const pacerZh = overrideActive
+    ? `呼吸节律 ${breath.inhaleSec} 秒吸/${breath.exhaleSec} 秒呼（手动高级覆盖，对称）。`
+    : physiologyDriven
+      ? `呼吸节律 ${breath.inhaleSec} 秒吸/${breath.exhaleSec} 秒呼，其快慢回应被试内自主神经对比。`
+      : `呼吸节律 ${breath.inhaleSec} 秒吸/${breath.exhaleSec} 秒呼（默认）。`;
+  const pacerEn = overrideActive
+    ? `Breath pace ${breath.inhaleSec}s inhale / ${breath.exhaleSec}s exhale (manual advanced override, symmetric).`
+    : physiologyDriven
+      ? `Breath pace ${breath.inhaleSec}s inhale / ${breath.exhaleSec}s exhale, whose speed responds to the within-subject autonomic contrast.`
+      : `Breath pace ${breath.inhaleSec}s inhale / ${breath.exhaleSec}s exhale (default).`;
   return isZh ? {
     input_basis: request.inputMode === 'context_only'
       ? `仅使用可在用户叙述中逐字核对的证据${request.selfReport ? '与用户直接填写的 SAM 维度自评' : ''}。`
@@ -1396,8 +1492,8 @@ const buildMappingTrace = (request, physiology, fusion, intent, parameters, appl
     sensory_intent_rule: presetEvidence
       ? `根据可核对的原文片段「${presetEvidence}」选定预设 ${intent.presetId}（场景族 ${intent.scene_family}）；参数直接复制自该预设单元。`
       : `未找到支持任一预设的原文片段，回退到默认预设 ${intent.presetId}（场景族 ${intent.scene_family}）；参数复制自默认单元。`,
-    light_rule: `版本化公式产生颜色 ${parameters.light.color}、亮度 ${parameters.light.brightness}，并受用户范围约束。`,
-    wind_rule: `版本化公式产生风力 ${parameters.wind.motor_min}–${parameters.wind.motor_max}，周期与灯光同步。`,
+    light_rule: `版本化公式产生颜色 ${parameters.light.color}、亮度 ${parameters.light.brightness}，并受用户范围约束。${pacerZh}`,
+    wind_rule: `版本化公式产生风力 ${parameters.wind.motor_min}–${parameters.wind.motor_max}，周期与灯光同步。${pacerZh}`,
     sound_rule: soundRuleZh,
     evidence_ids: [...new Set([
       ...(physiology?.evidenceIds || []),
@@ -1418,8 +1514,8 @@ const buildMappingTrace = (request, physiology, fusion, intent, parameters, appl
     sensory_intent_rule: presetEvidence
       ? `Preset ${intent.presetId} selected from grounded span 「${presetEvidence}」 (scene family ${intent.scene_family}); parameters copied from the preset cell.`
       : `No span supported a preset, so the default preset ${intent.presetId} was used (scene family ${intent.scene_family}); parameters copied from the default cell.`,
-    light_rule: `The versioned formula produced ${parameters.light.color} at brightness ${parameters.light.brightness}, bounded by user limits.`,
-    wind_rule: `The versioned formula produced airflow ${parameters.wind.motor_min}–${parameters.wind.motor_max}, synchronized with light.`,
+    light_rule: `The versioned formula produced ${parameters.light.color} at brightness ${parameters.light.brightness}, bounded by user limits. ${pacerEn}`,
+    wind_rule: `The versioned formula produced airflow ${parameters.wind.motor_min}–${parameters.wind.motor_max}, synchronized with light. ${pacerEn}`,
     sound_rule: soundRuleEn,
     evidence_ids: [...new Set([
       ...(physiology?.evidenceIds || []),
@@ -1556,7 +1652,14 @@ export const composeAnalysisResponse = (
     request.inputMode,
     request.selfReport,
   );
-  const mapped = mapSensoryIntent(normalized.sensoryIntent, request);
+  // R3: derive the breathing pacer from the within-subject physiology contrast
+  // (deterministic, AFTER the model call; physiology never reaches the LLM). The
+  // previous response's breath enables the "hold" (recovering) semantics on a
+  // second pass. In context_only there is no physiology, so pacer stays null and
+  // mapSensoryIntent falls back to the neutral default.
+  const previousBreath = request.previousResponse?.parameters?.light?.breath || null;
+  const pacer = physiology ? derivePacerFromPhysiology(physiology, previousBreath) : null;
+  const mapped = mapSensoryIntent(normalized.sensoryIntent, request, pacer);
   const appliedConstraints = [...normalized.warnings, ...mapped.applied];
   const explanation = buildExplanation(
     request,
@@ -1618,6 +1721,7 @@ export const __testables = {
   normalizeModelOutput,
   fuseEvidence,
   mapSensoryIntent,
+  derivePacerFromPhysiology,
   selectSoundscape,
   containsPhysiologyReference,
   evidenceIsGrounded,

@@ -1,5 +1,5 @@
 {
-  "version": "softlanding-evidence-v1.1.0",
+  "version": "softlanding-evidence-v1.2.0",
   "updated": "2026-08-13",
   "epistemic_posture": {
     "physiology": "PPG-derived pulse-rate variability is descriptive, contextual evidence. It is not an emotion detector and is never used alone to label an emotion.",
@@ -50,6 +50,11 @@
   },
   "sensory_mapping": {
     "default_preset": "soft_neutral_default",
+    "breath_pacer": {
+      "neutral": { "inhaleSec": 4, "exhaleSec": 6 },
+      "slowest": { "inhaleSec": 4, "exhaleSec": 8 },
+      "clamp": { "inhaleMin": 3, "inhaleMax": 6, "exhaleMin": 4, "exhaleMax": 10, "cycleMin": 2, "cycleMax": 12 }
+    },
     "presets": {
       "warm_dim_cocoon": {
         "label_zh": "温暖昏暗茧房",

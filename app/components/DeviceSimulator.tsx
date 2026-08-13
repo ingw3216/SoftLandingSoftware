@@ -96,14 +96,23 @@ const DeviceSimulator: React.FC<DeviceSimulatorProps> = ({ params, preferences, 
             if (isCustomCommand) {
                 serialString = JSON.stringify(currentPayloadToSend);
             } else {
-                // Serial Format: {"l":["#FF0000",200,"breathe",4],"f":[255,80,4]}
+                // Serial Format: {"l":["#FF0000",200,"breathe",4],"f":[255,80,4],"br":[4,8]}
                 // Re-access safe variables
                 const l = params.light || { color: "#ffffff", brightness: 0, breath_cycle: 1 };
                 const w = params.wind || { motor_breath_cycle: 1 };
 
+                // R3: backward-compatible asymmetric pacer. The cycle already
+                // rides in "l"/"f"; the NEW optional top-level "br":[inhale,exhale]
+                // carries the split. Old firmware ignores the unknown key and
+                // stays symmetric, so no capability handshake is needed. When the
+                // analysis omitted breath (legacy result), fall back to a
+                // symmetric split of the scalar cycle.
+                const breath = l.breath || { inhaleSec: l.breath_cycle / 2, exhaleSec: l.breath_cycle / 2 };
+
                 const serialData = {
                     l: [l.color, lightBrightness, enableLight ? l.effect : 'solid', l.breath_cycle],
-                    f: [motorMax, motorMin, w.motor_breath_cycle]
+                    f: [motorMax, motorMin, w.motor_breath_cycle],
+                    br: [breath.inhaleSec, breath.exhaleSec]
                 };
                 serialString = JSON.stringify(serialData);
             }

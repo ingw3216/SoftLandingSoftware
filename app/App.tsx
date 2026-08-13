@@ -80,6 +80,9 @@ const DEFAULT_PREFERENCES: OutputPreferences = {
   minVolume: 0,
   maxVolume: 204,
   preferredBreathCycle: 6,
+  // R3: the manual breath slider is an ADVANCED OVERRIDE, off by default. When
+  // off, the within-subject physiology contrast drives the (asymmetric) pacer.
+  breathOverride: false,
   userInstructions: "",
   aiLearnedPreferences: "",
   enableLight: true,
@@ -1995,12 +1998,19 @@ const App: React.FC = () => {
                          <h4 className="text-xs font-bold text-stone-400 uppercase tracking-wider">{txt.hardwareLimits}</h4>
                          <div className="space-y-4">
                             <div>
-                                <div className="flex justify-between text-sm mb-2 text-stone-600 font-bold">
+                                <div className="flex justify-between items-center text-sm mb-2 text-stone-600 font-bold">
                                 <span>{txt.breathCycle}</span>
-                                <span className="text-rose-500">{preferences.preferredBreathCycle}s</span>
+                                <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                                  <input type="checkbox" className="accent-indigo-500 w-4 h-4 rounded" checked={preferences.breathOverride === true} onChange={e => setPreferences({...preferences, breathOverride: e.target.checked})} />
+                                  <span className="text-[11px] font-semibold text-stone-500">{txt.breathOverride}</span>
+                                </label>
                                 </div>
-                                <input type="range" min="2" max="12" step="0.5" className="w-full accent-indigo-500 h-2 bg-stone-200 rounded-lg appearance-none cursor-pointer" value={preferences.preferredBreathCycle} onChange={e => setPreferences({...preferences, preferredBreathCycle: parseFloat(e.target.value)})} />
-                                <p className="text-[10px] text-stone-400 mt-1.5 text-right font-medium">{txt.breathCycleHelp}</p>
+                                <div className="flex justify-between text-xs mb-1 text-stone-500 font-semibold">
+                                <span className={preferences.breathOverride ? '' : 'text-stone-300'}>{txt.breathCycle}</span>
+                                <span className={preferences.breathOverride ? 'text-rose-500' : 'text-stone-300'}>{preferences.preferredBreathCycle}s</span>
+                                </div>
+                                <input type="range" min="2" max="12" step="0.5" disabled={!preferences.breathOverride} className={`w-full accent-indigo-500 h-2 bg-stone-200 rounded-lg appearance-none cursor-pointer ${preferences.breathOverride ? '' : 'opacity-40 cursor-not-allowed'}`} value={preferences.preferredBreathCycle} onChange={e => setPreferences({...preferences, preferredBreathCycle: parseFloat(e.target.value)})} />
+                                <p className="text-[10px] text-stone-400 mt-1.5 text-right font-medium">{preferences.breathOverride ? txt.breathCycleHelp : txt.breathOverrideHelp}</p>
                             </div>
                             <div className="h-px bg-stone-200 my-1"></div>
                             <RangeSlider

@@ -312,6 +312,61 @@ test('same intent maps deterministically inside user hardware bounds', () => {
   assert.equal(first.stress_score, undefined);
 });
 
+// --- R3: the within-subject physiology contrast drives the breathing pacer ---
+
+test('activation-like physiology drives the slowest asymmetric pacer', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const result = composeAnalysisResponse(rawExtraction, request);
+  // baseRequest is an activation-like fixture (RMSSD z <= -1, HR z >= +1).
+  assert.equal(result.parameters.light.breath.cycleSec, 12);
+  assert.ok(result.parameters.light.breath.exhaleSec > result.parameters.light.breath.inhaleSec);
+  assert.deepEqual(result.parameters.light.breath, { inhaleSec: 4, exhaleSec: 8, cycleSec: 12 });
+  // The asymmetric split mirrors onto wind; the legacy scalar carries the cycle.
+  assert.deepEqual(result.parameters.wind.breath, result.parameters.light.breath);
+  assert.equal(result.parameters.light.breath_cycle, 12);
+  assert.equal(result.parameters.wind.motor_breath_cycle, 12);
+  assert.ok(result.mapping_trace.applied_constraints.includes('pacer_from_physiology'));
+});
+
+test('breathOverride makes the manual slider win as a symmetric split', () => {
+  const request = __testables.validateRequest(baseRequest('hrv_context', { breathOverride: true }));
+  const result = composeAnalysisResponse(rawExtraction, request);
+  // preferredBreathCycle is 7 -> symmetric inhale = exhale = 3.5.
+  assert.deepEqual(result.parameters.light.breath, { inhaleSec: 3.5, exhaleSec: 3.5, cycleSec: 7 });
+  assert.equal(result.parameters.light.breath.inhaleSec, result.parameters.light.breath.exhaleSec);
+  assert.equal(result.parameters.light.breath_cycle, 7);
+  assert.ok(result.mapping_trace.applied_constraints.includes('pacer_from_user_override'));
+});
+
+test('a recovering contrast holds the previous breath (neutral with no previous)', () => {
+  // Arousal contrast is neutral (no high-arousal trigger); the recovery contrast
+  // meets RMSSD z >= +1 AND HR z <= -1, so the pacer HOLDS the previous breath.
+  const recovering = {
+    contrasts: {
+      arousal: { zLnRmssd: 0, zHeartRate: 0, direction: 'stable' },
+      recovery: { zLnRmssd: 1.5, zHeartRate: -1.5, direction: 'recovery_like' },
+    },
+  };
+  const previous = { inhaleSec: 4, exhaleSec: 8, cycleSec: 12 };
+  const held = __testables.derivePacerFromPhysiology(recovering, previous);
+  assert.deepEqual(held, { inhaleSec: 4, exhaleSec: 8, cycleSec: 12 });
+  // With no previous breath, "hold" degrades to the neutral default.
+  const noPrevious = __testables.derivePacerFromPhysiology(recovering, null);
+  assert.deepEqual(noPrevious, { inhaleSec: 4, exhaleSec: 6, cycleSec: 10 });
+});
+
+test('context_only yields the neutral pacer with no physiology-term leak', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const result = composeAnalysisResponse(rawExtraction, request);
+  assert.deepEqual(result.parameters.light.breath, { inhaleSec: 4, exhaleSec: 6, cycleSec: 10 });
+  assert.deepEqual(result.parameters.wind.breath, { inhaleSec: 4, exhaleSec: 6, cycleSec: 10 });
+  assert.equal(result.parameters.light.breath_cycle, 10);
+  assert.ok(result.mapping_trace.applied_constraints.includes('pacer_neutral_default'));
+  // The pacer wording in the trace must not trip the physiology firewall guard.
+  assert.equal(__testables.containsPhysiologyReference(result.mapping_trace.light_rule), false);
+  assert.equal(__testables.containsPhysiologyReference(result.mapping_trace.wind_rule), false);
+});
+
 // --- R2 (retrieval layer): soundscape category selection ------------------
 
 // Build an extraction whose only sensory signal is a grounded soundscape wish
@@ -518,6 +573,8 @@ test('disabled modalities produce zero actuator intensity', () => {
     'airflow_disabled',
     'flash_prohibited',
     'light_disabled',
+    // R3: context_only has no physiology, so the pacer is the neutral default.
+    'pacer_neutral_default',
     'sound_disabled',
   ]);
 });

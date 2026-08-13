@@ -76,6 +76,10 @@ export interface OutputPreferences {
   minVolume: number; // 0-255
   maxVolume: number; // 0-255
   preferredBreathCycle: number; // seconds (target rhythm)
+  // R3: the manual slider is now an ADVANCED OVERRIDE. When false (default) the
+  // breathing pacer follows the within-subject physiology contrast; when true the
+  // slider forces a symmetric cycle (inhale=exhale=cycle/2).
+  breathOverride?: boolean;
   userInstructions: string; // Natural language input
   aiLearnedPreferences: string; // AI's inferred model of the user (Auto-filled)
   // Device selection
@@ -85,17 +89,29 @@ export interface OutputPreferences {
 }
 
 // AI Response Structures
+
+// R3: an ASYMMETRIC inhale/exhale split. cycleSec === inhaleSec + exhaleSec.
+export interface BreathParams {
+  inhaleSec: number;
+  exhaleSec: number;
+  cycleSec: number;
+}
+
 export interface LightParams {
   color: string;
   brightness: number; // 0-255
   effect: 'solid' | 'breathe' | 'flash';
-  breath_cycle: number; // seconds
+  breath_cycle: number; // seconds (legacy scalar; kept for back-compat)
+  // R3: asymmetric pacer. Optional so old saved sessions still load.
+  breath?: BreathParams;
 }
 
 export interface WindParams {
   motor_max: number; // 0-255
   motor_min: number; // 0-255
-  motor_breath_cycle: number; // seconds
+  motor_breath_cycle: number; // seconds (legacy scalar; kept for back-compat)
+  // R3: asymmetric pacer, mirrors light.breath. Optional for back-compat.
+  breath?: BreathParams;
 }
 
 export interface SoundParams {

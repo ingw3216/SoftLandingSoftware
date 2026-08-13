@@ -54,6 +54,10 @@ struct FanConfig {
   uint8_t motorMax;
   uint8_t motorMin;
   float cycleSeconds;
+  // R3: length of the inhale (rise) portion of the breath. The exhale is the
+  // remainder of cycleSeconds. Defaults to cycleSeconds*0.5 for a symmetric wave,
+  // which reproduces the pre-R3 behaviour when no "br" key is received.
+  float inhaleSeconds;
 };
 
 struct LightConfig {
@@ -61,10 +65,12 @@ struct LightConfig {
   uint8_t brightness;
   LightEffect effect;
   float cycleSeconds;
+  // R3: inhale (rise) length; see FanConfig::inhaleSeconds.
+  float inhaleSeconds;
 };
 
-FanConfig fanConfig = {0, 0, DEFAULT_CYCLE_SECONDS};
-LightConfig lightConfig = {0x000000UL, 0, EFFECT_SOLID, DEFAULT_CYCLE_SECONDS};
+FanConfig fanConfig = {0, 0, DEFAULT_CYCLE_SECONDS, DEFAULT_CYCLE_SECONDS * 0.5f};
+LightConfig lightConfig = {0x000000UL, 0, EFFECT_SOLID, DEFAULT_CYCLE_SECONDS, DEFAULT_CYCLE_SECONDS * 0.5f};
 
 uint8_t lastFanSpeed = 255;  // Forces the first PWM write.
 uint32_t lastLedColor = 0xFFFFFFFFUL;
@@ -244,16 +250,35 @@ float validCycleOr(float value, float fallback) {
   return value;
 }
 
-float calculateBreathFactor(unsigned long nowMs, float cycleSeconds) {
+// R3: asymmetric breathing waveform. Within [0, inhaleMs) the factor rises
+// 0 -> 1 (half-cosine); within [inhaleMs, cycleMs) it falls 1 -> 0. When
+// inhaleSeconds <= 0 (or is degenerate) it defaults to cycleSeconds*0.5, giving a
+// symmetric rise/fall. The output stays in [0,1] and is continuous at the inhale
+// boundary and at the cycle wrap.
+float calculateBreathFactor(unsigned long nowMs, float cycleSeconds, float inhaleSeconds) {
   const float safeCycle = validCycleOr(cycleSeconds, DEFAULT_CYCLE_SECONDS);
   const unsigned long cycleMs = (unsigned long)(safeCycle * 1000.0f);
   if (cycleMs == 0) return 0.0f;
 
-  const float phase = (nowMs % cycleMs) / (float)cycleMs * 2.0f * PI;
-  const float rawSine = (sin(phase - PI / 2.0f) + 1.0f) / 2.0f;
+  float inhale = inhaleSeconds;
+  if (!(inhale > 0.0f) || inhale >= safeCycle) inhale = safeCycle * 0.5f;
+  const unsigned long inhaleMs = (unsigned long)(inhale * 1000.0f);
+  const unsigned long t = nowMs % cycleMs;
 
-  if (rawSine <= DEFAULT_PAUSE_RATIO) return 0.0f;
-  return (rawSine - DEFAULT_PAUSE_RATIO) / (1.0f - DEFAULT_PAUSE_RATIO);
+  if (inhaleMs == 0 || inhaleMs >= cycleMs) {
+    // Degenerate split: symmetric half-cosine over the whole cycle.
+    const float phase = (float)t / (float)cycleMs;
+    return (1.0f - cos(phase * 2.0f * PI)) * 0.5f;
+  }
+
+  if (t < inhaleMs) {
+    // Inhale: rise 0 -> 1.
+    const float p = (float)t / (float)inhaleMs;
+    return (1.0f - cos(p * PI)) * 0.5f;
+  }
+  // Exhale: fall 1 -> 0 over the remainder of the cycle.
+  const float p = (float)(t - inhaleMs) / (float)(cycleMs - inhaleMs);
+  return (1.0f + cos(p * PI)) * 0.5f;
 }
 
 bool parseHexColor(const char* text, uint32_t& output) {
@@ -368,6 +393,9 @@ bool parseLightArray(const char* json, LightConfig& output, bool& present) {
     output.effect = output.brightness == 0 ? EFFECT_SOLID : EFFECT_BREATHE;
   }
 
+  // Default to a symmetric split for this command; an optional "br" key later in
+  // the same line overrides it. This keeps commands without "br" fully symmetric.
+  output.inhaleSeconds = output.cycleSeconds * 0.5f;
   return consumeCharacter(cursor, ']');
 }
 
@@ -396,6 +424,33 @@ bool parseFanArray(const char* json, FanConfig& output, bool& present) {
     output.motorMax = temporary;
   }
   output.cycleSeconds = validCycleOr(cycle, fanConfig.cycleSeconds);
+  // Symmetric by default; overridden by an optional "br" key on the same line.
+  output.inhaleSeconds = output.cycleSeconds * 0.5f;
+  return true;
+}
+
+// R3: optional top-level "br":[inhaleSec, exhaleSec]. Only br[0] (inhale) is
+// consumed; the exhale is implied by the cycle already carried in "l"/"f". Old
+// firmware never looked for this key, so emitting it is fully back-compatible.
+bool parseBreathArray(const char* json, float& inhaleOut, bool& present) {
+  const char* cursor = findArrayForKey(json, "\"br\"");
+  present = cursor != NULL;
+  if (!present) return true;
+
+  ++cursor;  // Skip '['.
+  float inhale = 0.0f;
+  if (!parseFloatValue(cursor, inhale)) return false;
+
+  // The optional second element (exhale) is accepted and ignored.
+  skipWhitespace(cursor);
+  if (*cursor == ',') {
+    ++cursor;
+    float exhale = 0.0f;
+    if (!parseFloatValue(cursor, exhale)) return false;
+  }
+  if (!consumeCharacter(cursor, ']')) return false;
+
+  inhaleOut = inhale;
   return true;
 }
 
@@ -413,11 +468,13 @@ void allOutputsOff() {
   fanConfig.motorMax = 0;
   fanConfig.motorMin = 0;
   fanConfig.cycleSeconds = DEFAULT_CYCLE_SECONDS;
+  fanConfig.inhaleSeconds = DEFAULT_CYCLE_SECONDS * 0.5f;
 
   lightConfig.color = 0x000000UL;
   lightConfig.brightness = 0;
   lightConfig.effect = EFFECT_SOLID;
   lightConfig.cycleSeconds = DEFAULT_CYCLE_SECONDS;
+  lightConfig.inhaleSeconds = DEFAULT_CYCLE_SECONDS * 0.5f;
 }
 
 bool processCommand(const char* json) {
@@ -437,6 +494,23 @@ bool processCommand(const char* json) {
       (!lightPresent && !fanPresent)) {
     Serial.println(F("ERR command"));
     return false;
+  }
+
+  // R3: the optional top-level "br":[inhale, exhale] overrides the symmetric
+  // split that parseLightArray/parseFanArray defaulted to. When "br" is absent,
+  // inhaleSeconds stays cycle*0.5 and the waveform remains symmetric (full
+  // back-compat with commands from older AuraFlow builds).
+  float inhaleSeconds = 0.0f;
+  bool breathPresent = false;
+  if (!parseBreathArray(json, inhaleSeconds, breathPresent)) {
+    Serial.println(F("ERR command"));
+    return false;
+  }
+  if (breathPresent) {
+    // Clamp against each cycle so the implied exhale (cycle - inhale) stays
+    // valid; a degenerate value falls back to a symmetric half-cycle split.
+    nextLight.inhaleSeconds = validCycleOr(inhaleSeconds, nextLight.cycleSeconds * 0.5f);
+    nextFan.inhaleSeconds = validCycleOr(inhaleSeconds, nextFan.cycleSeconds * 0.5f);
   }
 
   // Apply only after the complete command has passed validation.
@@ -498,7 +572,7 @@ void updateLight(unsigned long nowMs) {
     desiredBrightness = isOn ? lightConfig.brightness : 0;
   }
   if (lightConfig.effect == EFFECT_BREATHE && lightConfig.brightness > 0) {
-    const float factor = calculateBreathFactor(nowMs, lightConfig.cycleSeconds);
+    const float factor = calculateBreathFactor(nowMs, lightConfig.cycleSeconds, lightConfig.inhaleSeconds);
     const uint8_t minimum = lightConfig.brightness < 2 ? lightConfig.brightness : 2;
     desiredBrightness = (uint8_t)lround(
       minimum + (lightConfig.brightness - minimum) * factor
@@ -510,7 +584,7 @@ void updateLight(unsigned long nowMs) {
 void updateFan(unsigned long nowMs) {
   uint8_t speed = 0;
   if (fanConfig.motorMax > 0 || fanConfig.motorMin > 0) {
-    const float factor = calculateBreathFactor(nowMs, fanConfig.cycleSeconds);
+    const float factor = calculateBreathFactor(nowMs, fanConfig.cycleSeconds, fanConfig.inhaleSeconds);
     speed = (uint8_t)lround(
       fanConfig.motorMin + (fanConfig.motorMax - fanConfig.motorMin) * factor
     );
