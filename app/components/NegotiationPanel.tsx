@@ -6,6 +6,21 @@ import { getTexts } from '../utils/translations';
 import { exportToJson } from '../utils/fileUtils';
 import VoiceInput from './VoiceInput';
 
+// A0 (mirrors App.tsx's SHOW_DEVICE_SIMULATOR). The pre-generation control panel
+// was already removed, but these manual sliders survived behind a collapsed
+// "advanced" disclosure — which is why the explanation screen kept claiming the
+// hardware bounds were "the range you set". They were not: nothing in the
+// participant flow ever opened this, so the six min/max values are the shipped
+// defaults, every round.
+//
+// With this false, the participant flow renders the wish box alone and the
+// bounds are honestly reported as system defaults (causal_chain bounds_source =
+// 'system_default'). Flip it to true to restore the researcher-facing sliders;
+// the moment a slider moves a bound away from DEFAULT_PREFERENCES the engine
+// recomputes bounds_source as 'user_adjusted' and the explanation switches to
+// "the range you set" on its own. Nothing else needs changing.
+const SHOW_ADVANCED_CONTROLS = false;
+
 interface NegotiationPanelProps {
   preferences: OutputPreferences;
   setPreferences: (prefs: OutputPreferences) => void;
@@ -111,7 +126,11 @@ const NegotiationPanel: React.FC<NegotiationPanelProps> = ({
           </div>
         </section>
 
-        {/* 2. Advanced (R4): manual sliders/gradient/breath demoted into a collapsed disclosure. */}
+        {/* 2. Advanced (R4): manual sliders/gradient/breath, researcher-only.
+            Gated by SHOW_ADVANCED_CONTROLS — see the note at the top of this
+            file. Unlike the device simulator this block owns no side effects, so
+            it is not rendered at all rather than hidden with CSS. */}
+        {SHOW_ADVANCED_CONTROLS && (
         <details className="group space-y-4 rounded-3xl border border-stone-200 bg-white/70 p-2">
           <summary className="cursor-pointer rounded-2xl px-4 py-3 text-sm font-extrabold uppercase tracking-widest text-stone-500 transition-colors hover:bg-stone-50">{txt.advancedLabel}</summary>
           <div className="mt-4 space-y-8 rounded-3xl border border-emerald-100 bg-emerald-50/50 p-8">
@@ -200,6 +219,7 @@ const NegotiationPanel: React.FC<NegotiationPanelProps> = ({
             </div>
           </div>
         </details>
+        )}
 
       </div>
 

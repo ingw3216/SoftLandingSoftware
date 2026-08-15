@@ -1,0 +1,364 @@
+{
+  "version": "softlanding-evidence-v1.2.1",
+  "updated": "2026-08-13",
+  "epistemic_posture": {
+    "physiology": "PPG-derived pulse-rate variability is descriptive, contextual evidence. It is not an emotion detector and is never used alone to label an emotion.",
+    "narrative": "Only emotions and needs explicitly stated by the user may be represented as such. Model-added emotion labels are prohibited.",
+    "mapping": "The model classifies the atmosphere the user explicitly asked for into one closed-enum preset; parameters are copied from that preset's bounded cell. Explicit user preferences and hardware constraints have higher priority.",
+    "explanation": "User-facing explanations are assembled from the recorded decision trace, not generated as free-form post-hoc rationales."
+  },
+  "physiology_policy": {
+    "policy_schema": "three-phase-within-subject-v1",
+    "measurement_label": "PPG-derived PRV",
+    "firmware_rmssd_calibration_intervals": 17,
+    "minimum_intervals": 30,
+    "recommended_window_seconds": 60,
+    "minimum_comparable_window_seconds": 30,
+    "irregular_jump_fraction": 0.2,
+    "irregular_jump_rate_limit": 0.2,
+    "descriptive_change_margins": {
+      "heart_rate_fraction": 0.05,
+      "ln_rmssd": 0.05
+    },
+    "phase_target_seconds": {
+      "baseline": 180,
+      "reflection": 120,
+      "settling": 300
+    },
+    "reflection_min_warn_seconds": 120,
+    "sdnn_report_min_seconds": 120,
+    "rolling_window_seconds": 60,
+    "rolling_window_step_seconds": 30,
+    "artifact_correction": {
+      "range_min_ms": 300,
+      "range_max_ms": 2000,
+      "malik_threshold": 0.2,
+      "sensitivity": { "low": 0.45, "medium": 0.25, "strong": 0.15 },
+      "quality_warn_fraction": 0.05,
+      "window_discard_fraction": 0.2
+    },
+    "within_subject_z": {
+      "meaningful_change_threshold": 1.0
+    },
+    "note": "The 60-second rolling window (step 30 s), the within-subject z threshold (|z| >= 1), the artifact-correction thresholds, and the phase target durations are transparent exploratory prototype choices, not diagnostic or population norms. Contrasts are within-subject and baseline-referenced; no absolute cut-offs are used. The firmware's 17-interval RMSSD calibration is not a statistical sufficiency criterion. Confirmatory use should select duration per metric, consider 4-5 minute recordings, and calibrate against ECG in the target protocol.",
+    "evidence_ids": [
+      "HRV-GUIDELINES-2024",
+      "HRV-STANDARDS-1996",
+      "UST-HRV-VALIDITY-2021",
+      "PPG-ERROR-2018"
+    ]
+  },
+  "sensory_mapping": {
+    "default_preset": "soft_neutral_default",
+    "breath_pacer": {
+      "neutral": { "inhaleSec": 4, "exhaleSec": 6 },
+      "slowest": { "inhaleSec": 4, "exhaleSec": 8 },
+      "clamp": { "inhaleMin": 3, "inhaleMax": 6, "exhaleMin": 4, "exhaleMax": 10, "cycleMin": 2, "cycleMax": 12 }
+    },
+    "presets": {
+      "warm_dim_cocoon": {
+        "label_zh": "温暖昏暗茧房",
+        "label_en": "warm & dim cocoon",
+        "scene_family": "refuge",
+        "color_proxy_hex": "#E8641E",
+        "brightness_band": { "min": 0.15, "max": 0.35 },
+        "airflow_center_fraction": 0.20,
+        "airflow_span_fraction": 0.10,
+        "volume_band": { "min": 0.20, "max": 0.40 },
+        "playback_speed": 0.90,
+        "sound_character": "quiet_nature",
+        "evidence_ids": ["LIGHT-NONALERTING-2025", "ART-1995", "BIOPHILIC-2014"],
+        "rationale_effect": "低melanopic、非警觉光 + 低音量自然声，降唤起（非主动镇静，而是避免升警觉）",
+        "rationale_effect_en": "Low-melanopic, non-alerting light + low-volume nature sound, lowering arousal (not active sedation, but avoiding a rise in alertness)",
+        "rationale_scene": "Refuge/庇护原型（Browning 2014; Appleton 1975）",
+        "rationale_scene_en": "Refuge / shelter archetype (Browning 2014; Appleton 1975)"
+      },
+      "cool_calm_water": {
+        "label_zh": "清凉平静水域",
+        "label_en": "cool calm water",
+        "scene_family": "water",
+        "color_proxy_hex": "#6FB7C9",
+        "brightness_band": { "min": 0.25, "max": 0.45 },
+        "airflow_center_fraction": 0.35,
+        "airflow_span_fraction": 0.15,
+        "volume_band": { "min": 0.30, "max": 0.50 },
+        "playback_speed": 0.90,
+        "sound_character": "water",
+        "evidence_ids": ["SOUND-NATURE-2021", "SRT-1991", "BIOPHILIC-2014", "TYPOLOGY-2010"],
+        "rationale_effect": "自然水声助副交感恢复（Buxton 2021），慢速纹理",
+        "rationale_effect_en": "Nature water sound aids parasympathetic recovery (Buxton 2021); slow texture",
+        "rationale_scene": "Presence of Water 原型 + 实证滨水类（Korpela 2010）",
+        "rationale_scene_en": "Presence of Water archetype + empirical waterside category (Korpela 2010)"
+      },
+      "open_bright_meadow": {
+        "label_zh": "开阔明亮草地",
+        "label_en": "open & bright meadow",
+        "scene_family": "prospect",
+        "color_proxy_hex": "#FFE3A8",
+        "brightness_band": { "min": 0.45, "max": 0.65 },
+        "airflow_center_fraction": 0.60,
+        "airflow_span_fraction": 0.25,
+        "volume_band": { "min": 0.30, "max": 0.50 },
+        "playback_speed": 0.95,
+        "sound_character": "quiet_nature",
+        "evidence_ids": ["SOUND-NATURE-2021", "SRT-1991", "BIOPHILIC-2014", "TYPOLOGY-2010"],
+        "rationale_effect": "自然声助恢复；更亮=升唤起的诚实权衡（Siraji 2025）",
+        "rationale_effect_en": "Nature sound aids recovery; brighter = raises arousal, kept as an honest trade-off (Siraji 2025)",
+        "rationale_scene": "Prospect/开阔原型 + 实证managed-nature类",
+        "rationale_scene_en": "Prospect / open-outlook archetype + empirical managed-nature category"
+      },
+      "soft_neutral_default": {
+        "label_zh": "柔和中性（默认）",
+        "label_en": "soft neutral (default)",
+        "scene_family": "neutral",
+        "color_proxy_hex": "#BFC6C9",
+        "brightness_band": { "min": 0.30, "max": 0.45 },
+        "airflow_center_fraction": 0.30,
+        "airflow_span_fraction": 0.12,
+        "volume_band": { "min": 0.25, "max": 0.40 },
+        "playback_speed": 0.90,
+        "sound_character": "minimal",
+        "evidence_ids": [],
+        "rationale_effect": "保守回退，最小唤起，无疗效声明",
+        "rationale_effect_en": "Conservative fallback, minimal arousal, no therapeutic claim",
+        "rationale_scene": "非承诺基线",
+        "rationale_scene_en": "A non-committal baseline"
+      }
+    },
+    "sound_character_priority": {
+      "quiet_nature": ["forest_ambient.mp3", "ocean_waves.mp3", "tide.mp3"],
+      "water": ["ocean_waves.mp3", "tide.mp3", "waterfall.mp3"],
+      "forest": ["forest_ambient.mp3"],
+      "warm_fire": ["fireplace.mp3"],
+      "tonal": ["singing_bowl.mp3", "soft_bell.mp3", "light_string.mp3"],
+      "minimal": ["soft_bell.mp3", "singing_bowl.mp3", "forest_ambient.mp3"],
+      "none": []
+    },
+    "soundscape": {
+      "note": "R2 retrieval layer. The LLM classifies the wish's soundscape into exactly one of the 12 closed-list categories (grounded by a verbatim span); code then deterministically retrieves the best LOCAL track. A category with no available local track is a coverage GAP: it is flagged needs_generation (to be filled OFFLINE by scripts/seed_soundscapes.py with Stable Audio Open) and, so playback still works now, falls back to the nearest available track by tag overlap. Runtime generation is OFF; needs_generation is only a flag + coverage log.",
+      "default_category": "neutral_bed",
+      "default_track_priority": ["forest_ambient.mp3", "ocean_waves.mp3", "tide.mp3", "waterfall.mp3", "fireplace.mp3"],
+      "preset_default_category": {
+        "warm_dim_cocoon": "fireplace",
+        "cool_calm_water": "ocean_waves",
+        "open_bright_meadow": "forest_birds",
+        "soft_neutral_default": "neutral_bed"
+      },
+      "exclude_patterns": ["drum", "tribal", "piano", "monkey", "alarm", "cow"],
+      "sound_library": {
+        "321174_Ambience__Rain__Moderate__C_wav.wav": { "environment": "rain", "elements": ["rain", "patter"] },
+        "321174_Ambience__Rain__Moderate__C_wav.mp3": { "environment": "rain", "elements": ["rain", "patter"] },
+        "ocean_waves.mp3": { "environment": "water", "elements": ["waves", "surf"] },
+        "tide.mp3": { "environment": "water", "elements": ["waves", "surf", "tide"] },
+        "waterfall.mp3": { "environment": "water", "elements": ["cascade", "spray"] },
+        "forest_ambient.mp3": { "environment": "forest", "elements": ["birdsong", "leaves", "breeze"] },
+        "fireplace.mp3": { "environment": "hearth", "elements": ["crackle", "ember"] },
+        "singing_bowl.mp3": { "environment": "tonal", "elements": ["bowl", "drone"] },
+        "soft_bell.mp3": { "environment": "tonal", "elements": ["bell", "chime"] },
+        "light_string.mp3": { "environment": "tonal", "elements": ["strings"] },
+        "tribal-drum-beat.mp3": { "environment": "percussion", "elements": ["drums", "beat"], "exclude_from_recovery": true }
+      },
+      "categories": [
+        {
+          "id": "rain_window",
+          "label_zh": "雨落窗棂",
+          "label_en": "rain on the window",
+          "tags": { "environment": "rain", "elements": ["rain", "patter"], "energy": "low" },
+          "preset_affinity": "warm_dim_cocoon",
+          "gen_prompt": "gentle steady rain on a window and roof, soft patter, no thunder, calm, seamless loopable ambience",
+          "local_tracks": ["321174_Ambience__Rain__Moderate__C_wav.wav", "321174_Ambience__Rain__Moderate__C_wav.mp3"]
+        },
+        {
+          "id": "ocean_waves",
+          "label_zh": "海浪",
+          "label_en": "ocean waves",
+          "tags": { "environment": "water", "elements": ["waves", "surf"], "energy": "low" },
+          "preset_affinity": "cool_calm_water",
+          "gen_prompt": "calm ocean waves washing on a beach, rhythmic gentle surf, distant sea, seamless loop",
+          "local_tracks": ["ocean_waves.mp3", "tide.mp3"]
+        },
+        {
+          "id": "forest_birds",
+          "label_zh": "林间鸟鸣",
+          "label_en": "forest birdsong",
+          "tags": { "environment": "forest", "elements": ["birdsong", "leaves", "breeze"], "energy": "low" },
+          "preset_affinity": "open_bright_meadow",
+          "gen_prompt": "peaceful forest at dawn, gentle melodic songbirds, light rustling leaves and breeze, no harsh or alarm calls, loop",
+          "local_tracks": ["forest_ambient.mp3"]
+        },
+        {
+          "id": "stream",
+          "label_zh": "溪流",
+          "label_en": "babbling stream",
+          "tags": { "environment": "water", "elements": ["stream", "trickle"], "energy": "low" },
+          "preset_affinity": "cool_calm_water",
+          "gen_prompt": "gentle babbling brook, water flowing over rocks, soft trickle, loop",
+          "local_tracks": []
+        },
+        {
+          "id": "meadow",
+          "label_zh": "草甸微风",
+          "label_en": "open meadow",
+          "tags": { "environment": "meadow", "elements": ["breeze", "grass", "distant-birds"], "energy": "low" },
+          "preset_affinity": "open_bright_meadow",
+          "gen_prompt": "open grassy meadow, soft breeze through grass, scattered distant birds and insects, spacious, loop",
+          "local_tracks": []
+        },
+        {
+          "id": "fireplace",
+          "label_zh": "炉火",
+          "label_en": "fireplace",
+          "tags": { "environment": "hearth", "elements": ["crackle", "ember"], "energy": "low" },
+          "preset_affinity": "warm_dim_cocoon",
+          "gen_prompt": "cozy fireplace, gentle wood crackling and ember pops, warm, loop",
+          "local_tracks": ["fireplace.mp3"]
+        },
+        {
+          "id": "summer_night",
+          "label_zh": "夏夜虫鸣",
+          "label_en": "summer night",
+          "tags": { "environment": "night", "elements": ["crickets", "breeze"], "energy": "low" },
+          "preset_affinity": "warm_dim_cocoon",
+          "gen_prompt": "calm summer night, crickets and a faint distant owl, gentle night breeze, loop",
+          "local_tracks": []
+        },
+        {
+          "id": "distant_thunder",
+          "label_zh": "远方轻雷",
+          "label_en": "distant thunder",
+          "tags": { "environment": "rain", "elements": ["rain", "distant-thunder"], "energy": "low" },
+          "preset_affinity": "warm_dim_cocoon",
+          "gen_prompt": "gentle rain with soft distant rolling thunder, sheltered indoors, non-startling, loop",
+          "local_tracks": []
+        },
+        {
+          "id": "garden",
+          "label_zh": "庭院",
+          "label_en": "quiet garden",
+          "tags": { "environment": "garden", "elements": ["songbirds", "insects", "fountain"], "energy": "low" },
+          "preset_affinity": "open_bright_meadow",
+          "gen_prompt": "quiet garden, songbirds, gentle insects, soft leaves, light fountain trickle, loop",
+          "local_tracks": []
+        },
+        {
+          "id": "breeze_trees",
+          "label_zh": "林梢微风",
+          "label_en": "breeze through trees",
+          "tags": { "environment": "wind", "elements": ["wind", "leaves"], "energy": "low" },
+          "preset_affinity": "soft_neutral_default",
+          "gen_prompt": "gentle wind through trees, airy breeze and soft leaf movement, no rain, loop",
+          "local_tracks": []
+        },
+        {
+          "id": "waterfall",
+          "label_zh": "瀑布",
+          "label_en": "waterfall",
+          "tags": { "environment": "water", "elements": ["cascade", "spray"], "energy": "medium" },
+          "preset_affinity": "cool_calm_water",
+          "gen_prompt": "steady gentle waterfall, soft cascade and light spray, calm pool, loop",
+          "local_tracks": ["waterfall.mp3"]
+        },
+        {
+          "id": "neutral_bed",
+          "label_zh": "中性自然底噪",
+          "label_en": "neutral nature bed",
+          "tags": { "environment": "none", "elements": ["soft-nature-noise"], "energy": "low" },
+          "preset_affinity": "soft_neutral_default",
+          "gen_prompt": "soft neutral nature ambience, gentle broadband green-noise wash, unobtrusive, loop",
+          "local_tracks": []
+        }
+      ]
+    },
+    "note": "Presets are a small, closed set of evidence-anchored parameter cells. A preset is accepted only when its preset_evidence is a verbatim span in user-authored text; otherwise the default preset is used. Parameter bands are bounded prototype values (axis A) to be preregistered and empirically evaluated; scene_family (axis B) records the environmental-psychology archetype. The cited studies motivate cautious, non-therapeutic design priors, not universal actuator recipes."
+  },
+  "evidence_catalog": [
+    {
+      "id": "HRV-GUIDELINES-2024",
+      "citation": "Quigley, Gianaros, Norman, et al. (2024). Publication guidelines for human heart rate and heart rate variability studies in psychophysiology—Part 1.",
+      "doi": "10.1111/psyp.14604",
+      "url": "https://doi.org/10.1111/psyp.14604",
+      "supports": "Cautious psychophysiological inference, measurement design, respiration and speech confounds, and PPG-specific considerations."
+    },
+    {
+      "id": "HRV-STANDARDS-1996",
+      "citation": "Task Force of the European Society of Cardiology and the North American Society of Pacing and Electrophysiology (1996). Heart rate variability: standards of measurement, physiological interpretation and clinical use.",
+      "doi": "10.1161/01.CIR.93.5.1043",
+      "url": "https://doi.org/10.1161/01.CIR.93.5.1043",
+      "supports": "Standard HRV definitions and comparable measurement windows."
+    },
+    {
+      "id": "UST-HRV-VALIDITY-2021",
+      "citation": "Burma, Graver, Miutz, et al. (2021). The validity and reliability of ultra-short-term heart rate variability parameters and the influence of physiological covariates.",
+      "doi": "10.1152/japplphysiol.00955.2020",
+      "url": "https://journals.physiology.org/doi/full/10.1152/japplphysiol.00955.2020",
+      "supports": "Ultra-short HRV validity and reliability depend on the metric and context; 60 seconds is an exploratory interface compromise rather than a universally sufficient RMSSD duration, and longer recordings are generally more reliable."
+    },
+    {
+      "id": "PPG-ERROR-2018",
+      "citation": "Georgiou et al. (2018). Profiling the propagation of error from PPG to HRV features in a wearable physiological-monitoring device.",
+      "url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC5933374/",
+      "supports": "PPG timing and motion error can propagate into RMSSD and other variability features."
+    },
+    {
+      "id": "SELF-REPORT-SAM-1994",
+      "citation": "Bradley & Lang (1994). Measuring emotion: The Self-Assessment Manikin and the Semantic Differential.",
+      "doi": "10.1016/0005-7916(94)90063-9",
+      "url": "https://doi.org/10.1016/0005-7916(94)90063-9",
+      "supports": "Low-burden dimensional self-report of affective experience. The application's 1–7 sliders are a study-specific adaptation and must not be reported as the original nine-point SAM format."
+    },
+    {
+      "id": "LIGHT-NONALERTING-2025",
+      "citation": "Siraji et al. (2025). Melanopic illuminance and the non-visual alerting response; plus Brown, Brainard, Cajochen, et al. (2022). Recommendations for daytime, evening, and nighttime indoor light exposure to best support physiology, sleep, and wakefulness in healthy adults. PLOS Biology.",
+      "doi": "10.1080/15502724.2025.2493669",
+      "url": "https://doi.org/10.1080/15502724.2025.2493669",
+      "supports": "Low-melanopic, non-alerting light is a cautious prior for lowering rather than raising arousal; a second reference (Brown et al. 2022, PLOS Biology, DOI 10.1371/journal.pbio.3001571) frames evening light recommendations. Dimmer, warmer light is treated as avoiding an alerting response, not as active sedation."
+    },
+    {
+      "id": "SOUND-NATURE-2021",
+      "citation": "Buxton, Pearson, Orians, et al. (2021). A synthesis of health benefits of natural sounds and their distribution in national parks. PNAS 118(14):e2013097118; plus Alvarsson, Wiens, & Nilsson (2010). Stress recovery during exposure to nature sound and environmental noise. IJERPH.",
+      "doi": "10.1073/pnas.2013097118",
+      "url": "https://doi.org/10.1073/pnas.2013097118",
+      "supports": "Natural sounds (especially water) are associated with stress reduction and parasympathetic recovery; a second reference (Alvarsson et al. 2010, IJERPH, DOI 10.3390/ijerph7031036) reports faster autonomic recovery under nature sound than noise."
+    },
+    {
+      "id": "BREATH-SPB-2024",
+      "citation": "Shao, Man, & Lee (2024). The effect of slow-paced breathing on cardiovascular and emotion functions. Mindfulness; plus Laborde et al. (2022). Effects of voluntary slow breathing on heart rate and heart rate variability. Psychophysiology 59(1):e13952.",
+      "doi": "10.1007/s12671-023-02294-2",
+      "url": "https://doi.org/10.1007/s12671-023-02294-2",
+      "supports": "Slow-paced breathing (~0.1 Hz) is associated with increased vagally mediated HRV; a second reference (Laborde et al. 2022, Psychophysiology, DOI 10.1111/psyp.13952) summarizes effects on HR and HRV. Catalog-only for R1; breathing pacing is R3/physiology scope."
+    },
+    {
+      "id": "ART-1995",
+      "citation": "Kaplan (1995). The restorative benefits of nature: Toward an integrative framework. Journal of Environmental Psychology 15(3):169-182.",
+      "doi": "10.1016/0272-4944(95)90001-2",
+      "url": "https://doi.org/10.1016/0272-4944(95)90001-2",
+      "supports": "Attention Restoration Theory: restorative environments (being away, soft fascination, extent, compatibility) motivate refuge-like, low-demand ambiences."
+    },
+    {
+      "id": "SRT-1991",
+      "citation": "Ulrich, Simons, Losito, et al. (1991). Stress recovery during exposure to natural and urban environments. Journal of Environmental Psychology 11(3):201-230.",
+      "doi": "10.1016/S0272-4944(05)80184-7",
+      "url": "https://doi.org/10.1016/S0272-4944(05)80184-7",
+      "supports": "Psychoevolutionary Stress Recovery Theory: natural (especially water and vegetated) scenes support faster stress recovery than urban scenes."
+    },
+    {
+      "id": "BIOPHILIC-2014",
+      "citation": "Browning, Ryan, & Clancy (2014). 14 Patterns of Biophilic Design. Terrapin Bright Green.",
+      "url": "https://www.terrapinbrightgreen.com/reports/14-patterns/",
+      "supports": "Design patterns including Prospect, Refuge, and Presence of Water that ground the scene_family archetypes used by the presets."
+    },
+    {
+      "id": "TYPOLOGY-2010",
+      "citation": "Korpela, Ylén, Tyrväinen, & Silvennoinen (2010). Favorite green, waterside and urban environments, restorative experiences and perceived health. Health Promotion International 25(2):200-209.",
+      "doi": "10.1093/heapro/daq007",
+      "url": "https://doi.org/10.1093/heapro/daq007",
+      "supports": "Empirical typology of favourite restorative places (green, waterside, urban) linking waterside/managed-nature settings to restorative experience."
+    },
+    {
+      "id": "LLM-EXPLANATION-2023",
+      "citation": "Turpin, Michael, Perez, & Bowman (2023). Language Models Don't Always Say What They Think: Unfaithful Explanations in Chain-of-Thought Prompting.",
+      "url": "https://arxiv.org/abs/2305.04388",
+      "supports": "Plausible model explanations need not faithfully represent the factors causing a model output."
+    }
+  ]
+}

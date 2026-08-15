@@ -3,12 +3,16 @@ import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { analyzeStressData, fetchRecovery, RecoverySummary } from './services/geminiService';
 import { exportToJson } from './utils/fileUtils';
 import { getTexts } from './utils/translations';
-import { AiOutputParams, AiResponse, OutputPreferences, InputMode, Language, PhysiologyInput, PhysiologySample, SelfReportInput, NarrativeInput } from './types';
+import { AiOutputParams, AiResponse, OutputPreferences, InputMode, Language, PhysiologyDirection, PhysiologyInput, PhysiologySample, RecoveryUnavailableReason, SelfReportInput, NarrativeInput, SessionRecoveryRecord } from './types';
+// Type-only: does NOT pull the lazy chunk into the initial bundle.
+import type { ExplanationRecovery } from './components/ExplanationView';
 import VoiceInput from './components/VoiceInput';
 import MemoryBank from './components/MemoryBank';
 import MusicSearchToast from './components/MusicSearchToast';
 import WelcomeScreen from './components/WelcomeScreen';
-import RangeSlider from './components/RangeSlider';
+import CaptureIndicator, { CapturePhase } from './components/CaptureIndicator';
+// R5: RangeSlider is no longer used here (the pre-generation "Limits & Rhythm" panel
+// was removed); components/RangeSlider.tsx stays because NegotiationPanel still uses it.
 
 const DeviceSimulator = React.lazy(() => import('./components/DeviceSimulator'));
 const ExplanationView = React.lazy(() => import('./components/ExplanationView'));
@@ -18,6 +22,33 @@ const NegotiationPanel = React.lazy(() => import('./components/NegotiationPanel'
 // four (optionally five) parallel titled boxes. Order is load-bearing for the
 // combined labeled string the pipeline consumes as `context`.
 const NARRATIVE_FIELDS = ['situate', 'naming', 'reframe', 'meaning', 'retell'] as const;
+
+// R5 (pre-generation narrative-only): the participant-facing run hides the device
+// simulator's visual shell (title bar, collapse chrome). The <DeviceSimulator>
+// component itself is NEVER unmounted, because it is the sole host for the serial
+// writes, the BLE writes, the <audio> element/playback, the reset command and the
+// 5-minute fade-out. Hiding it visually (display:none) keeps every one of those
+// side effects alive. Flip this back to `true` to restore the researcher panel.
+const SHOW_DEVICE_SIMULATOR = false;
+
+// --- self-report scale (SAM-DERIVED, 1-7) ------------------------------------
+//
+// ONE definition of the scale, so the slider bounds, the "/7" badge, the printed
+// ticks, the import clamp and the reset default cannot drift apart. They were
+// four independent literals before, which is how a scale change gets applied to
+// some of them and not others.
+//
+// NOT the Self-Assessment Manikin. SAM (Bradley & Lang 1994, evidence catalog
+// SELF-REPORT-SAM-1994) is a validated 9-point PICTORIAL scale; this is two
+// numeric sliders with word anchors borrowing its valence/arousal dimensions,
+// which is why the logged instrument id says DERIVED and states its own range.
+// The id below must stay in sync with analysisEngine.js validateRequest(), which
+// is what actually stamps it onto a record.
+const SELF_REPORT_SCALE_MIN = 1;
+const SELF_REPORT_SCALE_MAX = 7;
+const SELF_REPORT_SCALE_POINTS = [1, 2, 3, 4, 5, 6, 7] as const;
+const SELF_REPORT_INSTRUMENT = 'SAM-DERIVED-VALENCE-AROUSAL-1-7';
+const SELF_REPORT_MIDPOINT = 4;
 
 const DEFAULT_NARRATIVE: NarrativeInput = {
   situate: '', naming: '', reframe: '', meaning: '', retell: '',
@@ -70,6 +101,14 @@ const restoreNarrative = (raw: any): NarrativeInput => {
   return { ...DEFAULT_NARRATIVE, situate: typeof raw === 'string' ? raw : '' };
 };
 
+// A0 PROVENANCE NOTE. The six range bounds below are mirrored in
+// services/analysisEngine.js as SYSTEM_DEFAULT_BOUNDS, which is what decides
+// whether the explanation screen may say "the range you set" or must say "the
+// system's default safety range". analysisEngine.js is plain JS and cannot
+// import this file, so the two tables are kept in sync by hand and pinned by a
+// test. If you change minBrightness / maxBrightness / minMotorSpeed /
+// maxMotorSpeed / minVolume / maxVolume here, change them there too — otherwise
+// every ordinary round starts reporting its bounds as user-adjusted.
 const DEFAULT_PREFERENCES: OutputPreferences = {
   soothingGradient: { start: "#cffafe", end: "#3b82f6" },
   maxMotorSpeed: 255,
@@ -191,6 +230,15 @@ const DEFAULT_SOUNDS = [
   'tide.mp3', 'tribal-drum-beat.mp3', 'waterfall.mp3',
 ];
 let soundLibraryRequest: Promise<string[]> | null = null;
+// B2: the runtime-generation flag is a server-side constant for the process's
+// lifetime, so it is fetched once per page load and shared, exactly like the
+// sound library above.
+let runtimeFlagRequest: Promise<boolean> | null = null;
+// Poll cadence for a background generation job. 2 s x 90 covers a cold start
+// (weights load, 15-30 s) plus sampling plus the guardrail pass with room to
+// spare; past that the round is almost certainly over anyway.
+const GENERATION_POLL_INTERVAL_MS = 2000;
+const GENERATION_POLL_MAX_ATTEMPTS = 90;
 
 const App: React.FC = () => {
   // Global Language State
@@ -209,7 +257,7 @@ const App: React.FC = () => {
   // `context` string (session log, export, NegotiationPanel, gating, engine).
   const context = useMemo(() => combineNarrative(narrative, language), [narrative, language]);
   const [selfReportEnabled, setSelfReportEnabled] = useState(false);
-  const [selfReportValues, setSelfReportValues] = useState({ valence: 4, arousal: 4 });
+  const [selfReportValues, setSelfReportValues] = useState({ valence: SELF_REPORT_MIDPOINT, arousal: SELF_REPORT_MIDPOINT });
 
   // Settings / Preferences
   const [preferences, setPreferences] = useState<OutputPreferences>(() => normalizePreferences());
@@ -260,12 +308,32 @@ const App: React.FC = () => {
   const [emergencyStopActive, setEmergencyStopActive] = useState<boolean>(false);
   const [experienceStatus, setExperienceStatus] = useState<'idle' | 'running' | 'ended'>('idle');
   const [experienceRemaining, setExperienceRemaining] = useState(EXPERIENCE_DURATION_SECONDS);
-  const [experienceEndReason, setExperienceEndReason] = useState<'completed' | 'stopped' | null>(null);
+  const [experienceEndReason, setExperienceEndReason] = useState<'completed' | 'stopped' | 'user_ended' | null>(null);
   // FIX1: auto, READ-ONLY post-session recovery summary (settling vs reflection).
   // Fetched exactly once when the experience ends, from an LLM-free/hardware-free
   // route. It NEVER mutates aiResult, enable* flags, or sends a device command.
   const [recoverySummary, setRecoverySummary] = useState<RecoverySummary | null>(null);
   const recoveryFetchedRef = useRef<boolean>(false);
+  // RECOVERY-PERSIST: the durable twin of `recoverySummary`. That state is
+  // display-only — it is set ONLY when the contrast turned out to be showable,
+  // and it is thrown away on unmount, so nothing about the settling phase ever
+  // reached disk. This ref holds the full record (raw settling samples + the
+  // /api/recovery response + the reason it is missing, when it is), and
+  // handleConfirmSave writes it into the exported session JSON. It is written on
+  // EVERY outcome, including the ones the UI stays silent about: "recovery was
+  // not computed because settling had too few beats" is itself a finding.
+  const recoveryRecordRef = useRef<SessionRecoveryRecord | null>(null);
+  // Render-visible mirror of the ref above. The ref is the source of truth for
+  // the export (handleConfirmSave reads it synchronously); a ref does not
+  // re-render, so the post-experience report — which has to print the settling
+  // window boundaries and the reason a comparison is missing — needs the same
+  // record as state. Written in exactly one place: persistRecoveryRecord.
+  const [recoveryRecord, setRecoveryRecord] = useState<SessionRecoveryRecord | null>(null);
+  // True once the CURRENT settling buffer has been written to a durable sink.
+  // Reset when a new settling phase starts. Read only by the archive-before-clear
+  // guard, so a buffer is archived at most once and an already-analysed buffer is
+  // not archived a second time.
+  const settlingConsumedRef = useRef<boolean>(false);
 
   // Memory Bank Animation State
   const [hasNewMemory, setHasNewMemory] = useState<boolean>(false);
@@ -298,6 +366,15 @@ const App: React.FC = () => {
   // Sound Library State
   const [soundLibrary, setSoundLibrary] = useState<string[]>([]);
 
+  // B2: runtime soundscape generation. All three of these stay at their initial
+  // values forever when the server flag is off (the default), which is what
+  // makes "flag off == pre-B2 behaviour" true by construction rather than by
+  // careful reading.
+  const [runtimeGenerationEnabled, setRuntimeGenerationEnabled] = useState(false);
+  const [generatedTrackSrc, setGeneratedTrackSrc] = useState<string | null>(null);
+  const [generationStatus, setGenerationStatus] =
+    useState<'idle' | 'running' | 'ready' | 'unavailable'>('idle');
+
   useEffect(() => {
     // A fresh/absent result clears the previous read-only recovery card and
     // re-arms the one-shot fetch guard so the next experience can produce its own.
@@ -315,23 +392,50 @@ const App: React.FC = () => {
     setExperienceEndReason(null);
   }, [aiResult]);
 
+  // THE tail path out of a running experience. Two callers — the countdown
+  // reaching zero, and the participant pressing "end the experience and show my
+  // report" — and they must not be allowed to drift apart: everything except the
+  // recorded reason is identical, and in particular the recovery fetch is
+  // triggered downstream by experienceStatus -> 'ended', so both callers get it.
+  //
+  // WHY THIS MATTERS: before the button existed, a participant who was finished
+  // early had only two exits — wait out the countdown, or press the emergency
+  // stop. In practice they did neither: they pressed Save, which clears aiResult,
+  // drops experienceStatus to 'idle', and takes the settling buffer to the
+  // archive-before-clear guard. The recovery contrast was never computed at all.
+  //
+  // Deliberately state-only and idempotent (no logging, no device write). React
+  // may invoke the setExperienceRemaining updater below more than once, and the
+  // durable record of how the experience ended is written by
+  // persistRecoveryRecord (SessionRecoveryRecord.experienceEndReason), which
+  // runs exactly once behind the recoveryFetchedRef one-shot guard.
+  //
+  // The emergency stop is NOT routed through here: it additionally writes an
+  // all-off payload to serial/BLE and sets emergencyStopActive, and folding a
+  // hardware write into the ordinary end path would make every normal ending
+  // send an emergency command.
+  const concludeExperience = (reason: 'completed' | 'user_ended') => {
+    setExperienceStatus('ended');
+    setExperienceRemaining(0);
+    setExperienceEndReason(reason);
+    setPreferences((current) => ({
+      ...current,
+      enableLight: false,
+      enableWind: false,
+      enableSound: false,
+    }));
+    document.querySelectorAll('audio').forEach((audio) => {
+      audio.volume = 0;
+      audio.pause();
+    });
+  };
+
   useEffect(() => {
     if (experienceStatus !== 'running') return;
     const timer = window.setInterval(() => {
       setExperienceRemaining((previous) => {
         if (previous > 1) return previous - 1;
-        setExperienceStatus('ended');
-        setExperienceEndReason('completed');
-        setPreferences((current) => ({
-          ...current,
-          enableLight: false,
-          enableWind: false,
-          enableSound: false,
-        }));
-        document.querySelectorAll('audio').forEach((audio) => {
-          audio.volume = 0;
-          audio.pause();
-        });
+        concludeExperience('completed');
         return 0;
       });
     }, 1000);
@@ -344,12 +448,39 @@ const App: React.FC = () => {
   // — the boundaries come from the existing experienceStatus interaction events.
   useEffect(() => {
     if (experienceStatus === 'running') {
+      // The report reads `recoveryRecord` for the reason a comparison is missing.
+      // A record from the PREVIOUS round must not still be sitting in state when
+      // this one ends, or the report can flash the previous round's reason during
+      // the few milliseconds before /api/recovery answers. The ref is deliberately
+      // NOT cleared here: it is the export's source of truth and its lifetime is
+      // governed by performAnalysis (see the comment there).
+      setRecoveryRecord(null);
       if (!settlingStartedAtRef.current) {
         settlingStartedAtRef.current = new Date().toISOString();
         settlingSamplesRef.current = [];
         setSettlingSampleCount(0);
+        // A brand-new settling phase has not been written anywhere yet.
+        settlingConsumedRef.current = false;
       }
     } else if (experienceStatus === 'idle') {
+      // ARCHIVE BEFORE CLEAR (RECOVERY-PERSIST). This branch is reached whenever
+      // aiResult is cleared: pressing 「生成」/Generate after an experience
+      // (performAnalysis(false) -> setAiResult(null)), switching input mode, or
+      // Reset. It used to wipe a full settling buffer — up to ~5 minutes of
+      // per-beat data — with no trace at all, and the participant was never told.
+      //
+      // WHY THIS FIX AND NOT A CONFIRM DIALOG: a dialog can be dismissed, and
+      // more importantly it can only protect the export, which exists only if the
+      // participant later clicks Save. Archiving here is unconditional, needs no
+      // change to the experienceStatus state machine (this is the same clear that
+      // already ran, with two lines in front of it), and reaches the server-side
+      // research jsonl immediately, so the data survives even a browser crash.
+      // The buffer is still cleared afterwards — the fix is that it is no longer
+      // clearing something that exists nowhere else.
+      const orphaned = settlingSamplesRef.current;
+      if (settlingStartedAtRef.current && orphaned.length > 0 && !settlingConsumedRef.current) {
+        persistRecoveryRecord(buildRecoveryRecord('discarded_buffer', null, 'discarded_before_analysis'));
+      }
       // A fresh analysis (aiResult cleared) resets the settling phase.
       settlingStartedAtRef.current = null;
       settlingSamplesRef.current = [];
@@ -365,17 +496,97 @@ const App: React.FC = () => {
     setSettlingSampleCount(tagged.length);
   }, [experienceStatus, physiologySamples]);
 
+  // RECOVERY-PERSIST: assemble the durable settling record. Called on both exit
+  // paths of the recovery effect (analysed / not analysed) and by the
+  // archive-before-clear guard, so a settling buffer can never disappear without
+  // leaving a row behind.
+  //
+  // RAW PER-BEAT SAMPLES vs SUMMARY-ONLY — the tradeoff, decided as RAW+SUMMARY:
+  //  1. A derived summary is only meaningful under the analysis policy that
+  //     produced it. This very round moves the fusion rule table v5 -> v6, and the
+  //     physiology thresholds/artifact correction have moved before. Exporting
+  //     only lnRMSSD/z would freeze each session at whatever policy was live that
+  //     day and make re-analysis under a later policy impossible. Raw IBI is the
+  //     only representation that survives an instrument change — which is exactly
+  //     the situation this project keeps being in.
+  //  2. Baseline (~255 beats) and reflection (~303 beats) are ALREADY exported
+  //     per-beat in inputs.physiology. Storing settling as a summary would make it
+  //     the one second-class phase and would break the ability to re-run
+  //     analyzePhysiology over the exported file offline.
+  //  3. The cost is bounded and small in relative terms: settling is ~5 minutes,
+  //     ~300-400 beats, i.e. roughly +25-30% on a file that is already ~240 KB of
+  //     mostly per-beat data. That is not the growth term worth optimising.
+  //  4. The summary is stored TOO (not instead), so the common question — "what
+  //     was the recovery contrast for this session" — is answerable by reading one
+  //     object, with no recomputation and no server logs.
+  const buildRecoveryRecord = (
+    source: SessionRecoveryRecord['source'],
+    summary: RecoverySummary | null,
+    // Narrowed from `string`: the report renders one sentence per value, and the
+    // Record in ExplanationView is exhaustive over this union, so an unspelled
+    // seventh reason is a compile error here rather than a blank box on screen.
+    unavailableReason: RecoveryUnavailableReason | null,
+  ): SessionRecoveryRecord => {
+    const settling = settlingSamplesRef.current;
+    const current = currentWindowSamplesRef.current;
+    return {
+      schemaVersion: 'recovery-export-v1',
+      source,
+      capturedAt: new Date().toISOString(),
+      inputMode,
+      experienceEndReason,
+      settling: settlingStartedAtRef.current
+        ? {
+          startedAt: settlingStartedAtRef.current,
+          endedAt: settling[settling.length - 1]?.timestamp || new Date().toISOString(),
+          sampleCount: settling.length,
+          samples: settling,
+        }
+        : null,
+      reflectionWindow: currentWindowStartedAtRef.current
+        ? {
+          startedAt: currentWindowStartedAtRef.current,
+          endedAt: current[current.length - 1]?.timestamp || null,
+          sampleCount: current.length,
+        }
+        : null,
+      summary,
+      unavailableReason,
+    };
+  };
+
+  // RECOVERY-PERSIST: one record -> two durable sinks. The session export (via
+  // recoveryRecordRef, read by handleConfirmSave) and the research jsonl (via
+  // logInteraction, written server-side immediately). The second one matters
+  // because it does not depend on the participant ever clicking Save.
+  const persistRecoveryRecord = (record: SessionRecoveryRecord) => {
+    recoveryRecordRef.current = record;
+    setRecoveryRecord(record);
+    if (record.settling && record.settling.sampleCount > 0) settlingConsumedRef.current = true;
+    if (sessionLogRef.current && Array.isArray(sessionLogRef.current.history)) {
+      sessionLogRef.current.history.push({ type: 'recovery_capture', ...record });
+    }
+    logInteraction({ eventType: 'recovery_capture', timestamp: record.capturedAt, ...record });
+  };
+
   // FIX1: auto, READ-ONLY post-session recovery. Fires ONCE when the experience
   // ends. If settling captured enough valid beats (same settlingReady / min-
   // interval check loadPhysiology uses), it packages the three-phase physiology
   // exactly as loadPhysiology does and calls the LLM-free /api/recovery route.
   // It only sets recoverySummary — it NEVER touches aiResult, enable* flags, or
-  // sends any device command. Insufficient settling or a failed call stays silent.
+  // sends any device command. Insufficient settling or a failed call stays silent
+  // IN THE UI, but is no longer silent on disk: every exit path below persists a
+  // record naming why nothing was shown.
   useEffect(() => {
     if (experienceStatus !== 'ended') return;
     if (recoveryFetchedRef.current) return;
-    if (inputMode !== 'hrv_context') return;
     recoveryFetchedRef.current = true; // one-shot guard, set before any await
+    if (inputMode !== 'hrv_context') {
+      // No physiology at all in this mode. Recorded anyway so "was the recovery
+      // contrast computed for this session?" always has an answer on disk.
+      persistRecoveryRecord(buildRecoveryRecord('post_experience_auto', null, 'not_hrv_mode'));
+      return;
+    }
 
     const baseline = physiologyBaselineRef.current;
     const capturedAt = baselineCapturedAtRef.current;
@@ -383,7 +594,9 @@ const App: React.FC = () => {
     const current = currentWindowSamplesRef.current;
     const settling = settlingSamplesRef.current;
     const settlingReady = settling.length >= MIN_VALID_INTERVALS && settlingStartedAtRef.current;
-    // Same sufficiency gates as loadPhysiology; if any fail, show nothing.
+    // Same sufficiency gates as loadPhysiology; if any fail, show nothing — but
+    // still record WHICH gate failed, so an absent recovery card is explainable
+    // after the fact instead of being indistinguishable from "never ran".
     if (
       baseline.length < MIN_VALID_INTERVALS
       || !capturedAt
@@ -391,6 +604,12 @@ const App: React.FC = () => {
       || current.length < MIN_VALID_INTERVALS
       || !settlingReady
     ) {
+      const reason = (baseline.length < MIN_VALID_INTERVALS || !capturedAt)
+        ? 'baseline_insufficient'
+        : (!windowStartedAt || current.length < MIN_VALID_INTERVALS)
+          ? 'reflection_insufficient'
+          : 'settling_insufficient';
+      persistRecoveryRecord(buildRecoveryRecord('post_experience_auto', null, reason));
       return;
     }
 
@@ -424,8 +643,15 @@ const App: React.FC = () => {
 
     let cancelled = false;
     (async () => {
-      const summary = await fetchRecovery(physiology, language);
+      const summary = await fetchRecovery(physiology, language, userName);
       if (cancelled) return;
+      // Persist unconditionally: a computed-but-not-showable contrast (direction
+      // 'insufficient') is data, and so is a failed request.
+      persistRecoveryRecord(buildRecoveryRecord(
+        'post_experience_auto',
+        summary,
+        summary ? null : 'request_failed',
+      ));
       // Only render when the read-only contrast is meaningful; otherwise silent.
       if (summary && summary.hasRecovery && summary.line) {
         setRecoverySummary(summary);
@@ -433,6 +659,73 @@ const App: React.FC = () => {
     })();
     return () => { cancelled = true; };
   }, [experienceStatus, inputMode, language, baselineWindowStartedAt]);
+
+  // --- post-experience report payload ---------------------------------------
+  //
+  // Everything the report needs that is NOT already on `aiResult`, assembled in
+  // one place. Nothing is computed here: every field is copied from a value the
+  // engine or the /api/recovery route already resolved. In particular the
+  // settling-phase summary and the settling-vs-reflection contrast are lifted
+  // verbatim out of `summarizeRecovery`'s `measure` — the report never re-derives
+  // a physiological number, and it never touches an actuator parameter.
+  //
+  // WHY SECTION 1 NEEDS A GRAFT: `aiResult.physiology_state` is a snapshot taken
+  // at analysis time, i.e. BEFORE the experience starts, so `phases.settling` is
+  // structurally null there and always will be. The post-experience capture is
+  // the only place the third stretch exists.
+  const reportRecovery = useMemo<ExplanationRecovery | null>(() => {
+    if (experienceStatus !== 'ended') return null;
+    const summary = recoverySummary || recoveryRecord?.summary || null;
+    const measure = summary?.measure || null;
+    const base = aiResult?.physiology_state || null;
+    const physiology = base && measure
+      ? {
+        ...base,
+        phases: {
+          ...base.phases,
+          settling: measure.phases?.settling ?? base.phases.settling,
+        },
+        contrasts: {
+          ...base.contrasts,
+          recovery: measure.contrast ?? base.contrasts.recovery,
+        },
+      }
+      : base;
+
+    // Window boundaries come from the live settling refs rather than from
+    // `recoveryRecord`, because the record for the SUCCESSFUL path is only
+    // written after /api/recovery answers, and the report is on screen before
+    // that. Both are built from the same two values, so this is the same window
+    // that reaches the export — just available synchronously.
+    const settling = settlingSamplesRef.current;
+    const startedAt = settlingStartedAtRef.current;
+
+    return {
+      direction: (summary?.direction as PhysiologyDirection) || 'insufficient',
+      hasRecovery: Boolean(summary?.hasRecovery),
+      line: summary?.line ?? null,
+      physiology,
+      window: startedAt
+        ? {
+          startedAt,
+          endedAt: settling[settling.length - 1]?.timestamp || null,
+          sampleCount: settling.length,
+        }
+        : null,
+      // Lets the view say "this window is longer than one experience can be",
+      // which is the visible symptom of the known cross-experience buffer defect.
+      nominalSeconds: EXPERIENCE_DURATION_SECONDS,
+      unavailableReason: recoveryRecord?.unavailableReason ?? null,
+      endReason: experienceEndReason,
+    };
+  }, [
+    experienceStatus,
+    experienceEndReason,
+    recoverySummary,
+    recoveryRecord,
+    aiResult,
+    settlingSampleCount,
+  ]);
 
   const experienceParams = useMemo<AiOutputParams | null>(() => {
     if (!aiResult) return null;
@@ -1080,6 +1373,106 @@ const App: React.FC = () => {
     return () => { active = false; };
   }, []);
 
+  // B2: read the runtime-generation flag once, from the endpoint that already
+  // exists. /api/health returns an object, so adding a key there is the least
+  // invasive option available — /api/sounds returns a bare string[] that this
+  // file consumes directly, and changing its shape would touch the retrieval
+  // path for the sake of a boolean. Unreachable backend => stays false => the
+  // whole feature stays dormant.
+  React.useEffect(() => {
+    let active = true;
+    runtimeFlagRequest ||= fetch('/api/health')
+      .then(res => (res.ok ? res.json() : null))
+      .then(payload => Boolean(payload?.runtimeGenerationEnabled))
+      .catch(() => false);
+    runtimeFlagRequest.then(enabled => { if (active) setRuntimeGenerationEnabled(enabled); });
+    return () => { active = false; };
+  }, []);
+
+  // B2: when the round's soundscape category has no local track, ask the server
+  // to generate one IN THE BACKGROUND.
+  //
+  // What this must never do is delay the experience. The analysis already
+  // returned a nearest-by-tag fallback track and DeviceSimulator is already
+  // playing it by the time this runs; a generated clip is a late upgrade that
+  // crossfades in, or it never arrives and nothing changes. Every failure path
+  // below therefore ends in "leave the fallback playing".
+  React.useEffect(() => {
+    setGeneratedTrackSrc(null);
+    setGenerationStatus('idle');
+
+    const selection = aiResult?.sound_selection;
+    if (!runtimeGenerationEnabled) return;
+    if (!selection?.needsGeneration || !selection.genPrompt || !selection.categoryId) return;
+    if (!preferences.enableSound) return;
+
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    setGenerationStatus('running');
+
+    const poll = async (jobId: string, attempt: number) => {
+      if (cancelled) return;
+      if (attempt > GENERATION_POLL_MAX_ATTEMPTS) {
+        setGenerationStatus('unavailable');
+        return;
+      }
+      try {
+        const res = await fetch(`/api/generate-soundscape/${jobId}`);
+        if (!res.ok) { setGenerationStatus('unavailable'); return; }
+        const job = await res.json();
+        if (cancelled) return;
+        if (job.status === 'ready' && job.url) {
+          // DeviceSimulator addresses local audio through the backend origin
+          // directly (not the Vite proxy); match that convention exactly.
+          setGeneratedTrackSrc(`http://localhost:3001${job.url}`);
+          setGenerationStatus('ready');
+          return;
+        }
+        if (job.status === 'rejected' || job.status === 'failed') {
+          // The clip exists on disk under pending_review/runtime/rejected/ for
+          // later listening, but it is never played.
+          console.warn('Generated soundscape not used:', job.status, job.problems || job.reason);
+          setGenerationStatus('unavailable');
+          return;
+        }
+        timer = setTimeout(() => poll(jobId, attempt + 1), GENERATION_POLL_INTERVAL_MS);
+      } catch (err) {
+        console.warn('Soundscape generation poll failed:', err);
+        setGenerationStatus('unavailable');
+      }
+    };
+
+    fetch('/api/generate-soundscape', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        categoryId: selection.categoryId,
+        genPrompt: selection.genPrompt,
+      }),
+    })
+      .then(async res => {
+        if (!res.ok) throw new Error(`generation refused (${res.status})`);
+        return res.json();
+      })
+      .then(job => {
+        if (cancelled) return;
+        if (!job?.jobId) throw new Error('no job id');
+        timer = setTimeout(() => poll(job.jobId, 1), GENERATION_POLL_INTERVAL_MS);
+      })
+      .catch(err => {
+        console.warn('Soundscape generation unavailable:', err);
+        if (!cancelled) setGenerationStatus('unavailable');
+      });
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+    // preferences.enableSound is intentionally not a dependency: toggling sound
+    // mid-round should not restart a generation job.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aiResult, runtimeGenerationEnabled]);
+
   // Derived for Chart
   // --- Real-time Logging Helper ---
   const logInteraction = (entry: any) => {
@@ -1215,6 +1608,13 @@ const App: React.FC = () => {
     setHasNewMemory(false); // Reset animation trigger
 
     if (!isRegeneration) {
+        // RECOVERY-PERSIST: a new session log means a new exported identity, so
+        // the previous round's recovery record must not ride along into it. It is
+        // deliberately NOT cleared on regeneration: a regeneration keeps the same
+        // session, and the record already computed for it is still the right one.
+        // The outgoing record is already durable in research_logs either way.
+        recoveryRecordRef.current = null;
+        setRecoveryRecord(null);
         setAiResult(null);
         setShowExplanation(false);
         setShowNegotiation(false);
@@ -1345,6 +1745,40 @@ const App: React.FC = () => {
   // Only the 3-minute quiet baseline locks narrative input; during reflection the
   // user must be able to type/speak freely (that IS the narration phase).
   const isPhysiologyInteractionLocked = baselinePhase === 'collecting';
+
+  // ——— 统一采集指示：纯显示派生值 ———
+  // 这里不新增任何 state，也不改动采集逻辑 / ref 赋值时机 / 请求体。
+  //   阶段 1 基线   -> baselineLiveSamples.length + baselineProgressSeconds
+  //   阶段 2 反思   -> currentLiveSamples.length + reflectionDurationSeconds
+  //   阶段 3 体验段 -> settlingSampleCount（早就在被 setState，只是此前从未渲染）
+  //     + 已用秒数。秒数由 experienceRemaining 反推，而不是用
+  //     settlingStartedAtRef：后者是 ref，不会触发重渲染，拿它计时界面不会走。
+  const physiologyCaptureEnabled = inputMode === 'hrv_context';
+  const captureConnected = Boolean(serialPort);
+  const settlingElapsedSeconds = experienceStatus === 'idle'
+    ? 0
+    : Math.max(0, EXPERIENCE_DURATION_SECONDS - experienceRemaining);
+  // 反思段在按下「生成」时被 finalizeReflectionCapture 冻结（phase -> 'ready'），
+  // 所以只有 'collecting' 才算still在记录。
+  const reflectionCapturing = reflectionActive && currentWindowPhase === 'collecting';
+  const activeCapture: { phase: CapturePhase; beats: number; seconds: number } | null =
+    !physiologyCaptureEnabled
+      ? null
+      : experienceStatus === 'running'
+        ? { phase: 'settling', beats: settlingSampleCount, seconds: settlingElapsedSeconds }
+        : baselinePhase === 'collecting'
+          ? { phase: 'baseline', beats: baselineLiveSamples.length, seconds: baselineProgressSeconds }
+          : reflectionCapturing
+            ? { phase: 'reflection', beats: currentLiveSamples.length, seconds: reflectionDurationSeconds }
+            : null;
+
+  // Once the experience is over the main column becomes the report, so the
+  // researcher-facing simulator chrome is hidden as well. The <DeviceSimulator>
+  // element itself stays mounted either way (it is the sole host for the serial
+  // writes, the BLE writes, the <audio> element, the reset command and the fade),
+  // exactly as when SHOW_DEVICE_SIMULATOR is false — only the shell is hidden.
+  const showSimulatorShell = SHOW_DEVICE_SIMULATOR && experienceStatus !== 'ended';
+
   const handleAnalyze = () => performAnalysis(false);
   const handleRegenerate = () => performAnalysis(true);
   const handleInputModeChange = (mode: InputMode) => {
@@ -1374,7 +1808,18 @@ const App: React.FC = () => {
           finalState: {
               preferences: preferences,
               negotiationFeedback: negotiationFeedback,
-              aiLearned: preferences.aiLearnedPreferences
+              aiLearned: preferences.aiLearnedPreferences,
+              // RECOVERY-PERSIST. Placed under finalState, not inputs, because it
+              // is by definition post-hoc: it can only exist after the experience
+              // has run, whereas `inputs` is the frozen state that fed the
+              // analysis. This is also why inputs.physiology.phases.settling is
+              // structurally always null — that snapshot is taken before the
+              // experience starts — and therefore why this field has to exist at
+              // all. It carries the raw settling beats AND the derived contrast,
+              // so the exported file answers "what was the recovery comparison
+              // after this experience" on its own, with no server log needed.
+              // Null when the experience never ended or no settling was captured.
+              recovery: recoveryRecordRef.current,
           },
           endTime: new Date().toISOString()
       };
@@ -1414,7 +1859,7 @@ const App: React.FC = () => {
       setPhysiologyError(null);
       setNarrative(DEFAULT_NARRATIVE);
       setSelfReportEnabled(false);
-      setSelfReportValues({ valence: 4, arousal: 4 });
+      setSelfReportValues({ valence: SELF_REPORT_MIDPOINT, arousal: SELF_REPORT_MIDPOINT });
       setAiResult(null);
       setError(null);
       setMusicSearchToast({ isVisible: false, stage: 'searching' }); // Hide any toast
@@ -1525,11 +1970,26 @@ const App: React.FC = () => {
         } else if (typeof json.context === 'string') {
           setNarrative(restoreNarrative(json.context));
         }
+        // SCALE HAZARD, stated rather than hidden: a config exported while the
+        // slider still ran 1-9 restores here through a clamp, so an 8 or a 9
+        // silently becomes a 7 and the reloaded rating is NOT the rating that was
+        // given. The clamp is kept (it is what stops an out-of-range value from
+        // reaching validateRequest, which throws), but the import is now flagged
+        // in the console so a researcher re-running an old config sees it. The
+        // affected records are listed in docs/sam-scale-1-9-to-1-7.md.
         if (json.selfReport && Number.isInteger(json.selfReport.valence) && Number.isInteger(json.selfReport.arousal)) {
+          if (json.selfReport.valence > SELF_REPORT_SCALE_MAX || json.selfReport.arousal > SELF_REPORT_SCALE_MAX) {
+            console.warn(
+              `[self-report] imported rating is outside the ${SELF_REPORT_SCALE_MIN}-${SELF_REPORT_SCALE_MAX} scale `
+              + `(valence ${json.selfReport.valence}, arousal ${json.selfReport.arousal}); it was probably captured on the `
+              + 'retired 1-9 slider. The value has been clamped and is NOT comparable with a 1-7 rating. '
+              + 'See docs/sam-scale-1-9-to-1-7.md.',
+            );
+          }
           setSelfReportEnabled(true);
           setSelfReportValues({
-            valence: Math.min(7, Math.max(1, json.selfReport.valence)),
-            arousal: Math.min(7, Math.max(1, json.selfReport.arousal)),
+            valence: Math.min(SELF_REPORT_SCALE_MAX, Math.max(SELF_REPORT_SCALE_MIN, json.selfReport.valence)),
+            arousal: Math.min(SELF_REPORT_SCALE_MAX, Math.max(SELF_REPORT_SCALE_MIN, json.selfReport.arousal)),
           });
         } else {
           setSelfReportEnabled(false);
@@ -1800,6 +2260,29 @@ const App: React.FC = () => {
                   </div>
                 </div>
 
+                {/* 常驻的轻量采集指示：贴着串口连接状态，任何时候都能确认
+                    系统还在不在记录。只读显示，不驱动任何采集。
+
+                    待机时（activeCapture 为 null）不再显示计数与秒数。此前那里
+                    显示的是 physiologySamples.length，即整场会话的累计间期数，
+                    而秒数固定为 0:00；两者与左侧的「尚未开始记录」并排，会被
+                    读成「这一阶段已经采了 N 个」——一个真实但答非所问的数字。
+                    改为显示「传感器已连接」，回答此刻真正被关心的那个问题。
+                    另外三处阶段内指示器不传 showCounts，行为完全不变：它们的
+                    beats 本来就是本阶段的计数，待机时为 0，显示出来是对的。 */}
+                {physiologyCaptureEnabled && (
+                  <CaptureIndicator
+                    language={language}
+                    phase={activeCapture ? activeCapture.phase : null}
+                    connected={captureConnected}
+                    state={activeCapture ? 'recording' : 'waiting'}
+                    beats={activeCapture ? activeCapture.beats : 0}
+                    seconds={activeCapture ? activeCapture.seconds : 0}
+                    showCounts={Boolean(activeCapture)}
+                    compact
+                  />
+                )}
+
                 {/* Errors & Hints */}
                 {connectionType === 'ble' && bleError && (
                     <div className="text-xs text-rose-500 font-semibold px-2 py-1 bg-rose-50 rounded-lg text-center">
@@ -1916,6 +2399,17 @@ const App: React.FC = () => {
                             <button type="button" onClick={capturePhysiologyBaseline} disabled={!serialPort || currentWindowPhase === 'preparing' || currentWindowPhase === 'collecting'} className="shrink-0 rounded-full bg-indigo-600 px-3 py-2 text-xs font-bold text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-stone-300">{baselinePhase === 'ready' ? (language === 'zh' ? '重新采集' : 'Restart') : (language === 'zh' ? '开始 180 秒' : 'Start 180 s')}</button>
                           )}
                         </div>
+                        {/* 阶段 1 的采集指示（与另外两段同一套视觉） */}
+                        <CaptureIndicator
+                          className="mt-3"
+                          language={language}
+                          phase="baseline"
+                          connected={captureConnected}
+                          state={baselinePhase === 'collecting' ? 'recording' : baselinePhase === 'ready' ? 'done' : 'waiting'}
+                          beats={baselinePhase === 'ready' ? physiologyBaseline.length : baselineLiveSamples.length}
+                          seconds={baselineProgressSeconds}
+                          showNote
+                        />
                       </div>
                       <p className="mt-3 text-xs text-stone-400">{physiologyError || txt.hrvHelp}</p>
                     </div>
@@ -1981,6 +2475,21 @@ const App: React.FC = () => {
                   </label>
                   {selfReportEnabled && (
                     <div className="mt-4 space-y-4 border-t border-violet-100 pt-4">
+                      {/* The scale is 7 points and is NOT the Self-Assessment
+                          Manikin. SAM (Bradley & Lang 1994) is a 9-point PICTORIAL
+                          instrument; these are two numeric sliders with word anchors
+                          and no figures, so what is logged is
+                          SAM-DERIVED-VALENCE-AROUSAL-1-7. Saying so on screen is not
+                          pedantry: six records in research_logs were captured on a
+                          1-9 slider and carry SAM-VALENCE-AROUSAL-1-9, and the
+                          activation thresholds are defined on 1-7 — see
+                          docs/sam-scale-1-9-to-1-7.md. */}
+                      <p className="rounded-xl border border-violet-100 bg-white/70 px-3 py-2 text-[11px] leading-relaxed text-stone-500">
+                        {txt.selfReportScaleNote}
+                        <span className="ml-1 font-mono text-[10px] text-stone-400">
+                          ({txt.selfReportInstrumentLabel} {SELF_REPORT_INSTRUMENT})
+                        </span>
+                      </p>
                       {([
                         ['valence', txt.valence, txt.valenceLow, txt.valenceHigh],
                         ['arousal', txt.arousal, txt.arousalLow, txt.arousalHigh],
@@ -1989,14 +2498,14 @@ const App: React.FC = () => {
                           <div className="flex items-center justify-between text-xs font-bold text-stone-600">
                             <span>{lowLabel}</span>
                             <span className="rounded-full bg-white px-3 py-1 text-violet-700 shadow-sm">
-                              {label}: {selfReportValues[field]}/7
+                              {label}: {selfReportValues[field]}/{SELF_REPORT_SCALE_MAX}
                             </span>
                             <span>{highLabel}</span>
                           </div>
                           <input
                             type="range"
-                            min="1"
-                            max="7"
+                            min={SELF_REPORT_SCALE_MIN}
+                            max={SELF_REPORT_SCALE_MAX}
                             step="1"
                             value={selfReportValues[field]}
                             onChange={(event) => setSelfReportValues((previous) => ({
@@ -2005,7 +2514,25 @@ const App: React.FC = () => {
                             }))}
                             className="mt-2 w-full accent-violet-600"
                             aria-label={label}
+                            aria-valuemin={SELF_REPORT_SCALE_MIN}
+                            aria-valuemax={SELF_REPORT_SCALE_MAX}
+                            aria-valuenow={selfReportValues[field]}
                           />
+                          {/* Printed tick marks. Without them the only statement of
+                              the scale's range is the "/7" badge above, which is
+                              easy to miss and impossible to reconstruct from a
+                              screenshot — and the range of this slider has already
+                              changed once during data collection. */}
+                          <div className="mt-1 flex justify-between px-0.5 font-mono text-[10px] tabular-nums text-stone-400">
+                            {SELF_REPORT_SCALE_POINTS.map((point) => (
+                              <span
+                                key={point}
+                                className={point === selfReportValues[field] ? 'font-bold text-violet-600' : undefined}
+                              >
+                                {point}
+                              </span>
+                            ))}
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -2036,6 +2563,17 @@ const App: React.FC = () => {
                         )}
                       </>
                     )}
+                    {/* 阶段 2 的采集指示 */}
+                    <CaptureIndicator
+                      className="mt-3"
+                      language={language}
+                      phase="reflection"
+                      connected={captureConnected}
+                      state={reflectionCapturing ? 'recording' : currentWindowPhase === 'ready' ? 'done' : 'waiting'}
+                      beats={currentWindowPhase === 'ready' ? currentWindowSamples.length : currentLiveSamples.length}
+                      seconds={reflectionDurationSeconds}
+                      showNote
+                    />
                   </div>
                 )}
 
@@ -2068,81 +2606,38 @@ const App: React.FC = () => {
                           </div>
                        </div>
 
-                       {/* Limits & Rhythm */}
-                       <div className="space-y-5 p-5 bg-stone-50/60 rounded-2xl border border-stone-100 mt-2">
-                         <h4 className="text-xs font-bold text-stone-400 uppercase tracking-wider">{txt.hardwareLimits}</h4>
-                         <div className="space-y-4">
-                            <div>
-                                <div className="flex justify-between items-center text-sm mb-2 text-stone-600 font-bold">
-                                <span>{txt.breathCycle}</span>
-                                <label className="flex items-center gap-1.5 cursor-pointer select-none">
-                                  <input type="checkbox" className="accent-indigo-500 w-4 h-4 rounded" checked={preferences.breathOverride === true} onChange={e => setPreferences({...preferences, breathOverride: e.target.checked})} />
-                                  <span className="text-[11px] font-semibold text-stone-500">{txt.breathOverride}</span>
-                                </label>
-                                </div>
-                                <div className="flex justify-between text-xs mb-1 text-stone-500 font-semibold">
-                                <span className={preferences.breathOverride ? '' : 'text-stone-300'}>{txt.breathCycle}</span>
-                                <span className={preferences.breathOverride ? 'text-rose-500' : 'text-stone-300'}>{preferences.preferredBreathCycle}s</span>
-                                </div>
-                                <input type="range" min="2" max="12" step="0.5" disabled={!preferences.breathOverride} className={`w-full accent-indigo-500 h-2 bg-stone-200 rounded-lg appearance-none cursor-pointer ${preferences.breathOverride ? '' : 'opacity-40 cursor-not-allowed'}`} value={preferences.preferredBreathCycle} onChange={e => setPreferences({...preferences, preferredBreathCycle: parseFloat(e.target.value)})} />
-                                <p className="text-[10px] text-stone-400 mt-1.5 text-right font-medium">{preferences.breathOverride ? txt.breathCycleHelp : txt.breathOverrideHelp}</p>
-                            </div>
-                            <div className="h-px bg-stone-200 my-1"></div>
-                            <RangeSlider
-                              label={txt.motorRange}
-                              minValue={preferences.minMotorSpeed}
-                              maxValue={preferences.maxMotorSpeed}
-                              onMinChange={(value) => setPreferences({ ...preferences, minMotorSpeed: value })}
-                              onMaxChange={(value) => setPreferences({ ...preferences, maxMotorSpeed: value })}
-                              minLabel={txt.min}
-                              maxLabel={txt.max}
-                              axisLabel={txt.rangeAxis}
-                              accentColor="#f43f5e"
-                              ariaLabel={txt.motorRange}
-                            />
-                            <RangeSlider
-                              label={txt.brightnessRange}
-                              minValue={preferences.minBrightness}
-                              maxValue={preferences.maxBrightness}
-                              onMinChange={(value) => setPreferences({ ...preferences, minBrightness: value })}
-                              onMaxChange={(value) => setPreferences({ ...preferences, maxBrightness: value })}
-                              minLabel={txt.min}
-                              maxLabel={txt.max}
-                              axisLabel={txt.rangeAxis}
-                              accentColor="#f59e0b"
-                              ariaLabel={txt.brightnessRange}
-                            />
-                            <RangeSlider
-                              label={txt.volumeRange}
-                              minValue={preferences.minVolume}
-                              maxValue={preferences.maxVolume}
-                              onMinChange={(value) => setPreferences({ ...preferences, minVolume: value })}
-                              onMaxChange={(value) => setPreferences({ ...preferences, maxVolume: value })}
-                              minLabel={txt.min}
-                              maxLabel={txt.max}
-                              axisLabel={txt.rangeAxis}
-                              accentColor="#10b981"
-                              ariaLabel={txt.volumeRange}
-                            />
-                         </div>
-
-                         {/* FIX2: first-pass "desired settling environment" wish box.
-                             Reuses the SAME label/placeholder as the R4 NegotiationPanel
-                             wish box so the concept reads identically across passes. It
-                             still feeds preferences.userInstructions, which
-                             buildAnalysisPrompt already reads — no prompt change needed. */}
-                         <div className="mt-5">
-                            <label className="block text-sm font-bold text-stone-500 uppercase tracking-wide mb-2.5">
-                                {txt.desiredEnvLabel}
-                            </label>
+                       {/* FIX2: first-pass "desired settling environment" wish box.
+                           R5: promoted OUT of the removed "Limits & Rhythm" block so that
+                           before generation the participant only ever talks to the system
+                           in prose — no manual sensory limits. The limit values themselves
+                           are untouched in DEFAULT_PREFERENCES / the `preferences` state and
+                           are still sent verbatim, so the request body is unchanged.
+                           Reuses the SAME label/placeholder as the R4 NegotiationPanel wish
+                           box so the concept reads identically across passes, and still
+                           feeds preferences.userInstructions, which buildAnalysisPrompt
+                           already reads — no prompt change needed. */}
+                       <div className="p-5 bg-stone-50/60 rounded-2xl border border-stone-100 mt-2">
+                          <label className="block text-sm font-bold text-stone-500 uppercase tracking-wide mb-1.5">
+                              {txt.desiredEnvLabel}
+                          </label>
+                          <p className="mb-3 text-[11px] leading-relaxed text-stone-400">{txt.desiredEnvPrompt}</p>
+                          <div className="relative">
                             <textarea
-                                className="w-full h-24 bg-white/60 border border-stone-200/80 rounded-2xl p-4 text-base text-stone-700 focus:ring-4 focus:ring-rose-100 focus:border-rose-300 focus:outline-none resize-none shadow-sm transition-all leading-relaxed"
+                                className="w-full h-32 bg-white/60 border border-stone-200/80 rounded-2xl p-4 pr-14 text-base text-stone-700 focus:ring-4 focus:ring-rose-100 focus:border-rose-300 focus:outline-none resize-none shadow-sm transition-all leading-relaxed"
                                 value={preferences.userInstructions}
-                                onChange={(e) => setPreferences({ ...preferences, userInstructions: e.target.value })}
+                                onChange={(e) => setPreferences((prev) => ({ ...prev, userInstructions: e.target.value }))}
                                 placeholder={txt.desiredEnvPlaceholder}
                             />
-                            <p className="text-xs text-stone-400 mt-2 ml-1">{txt.userInstructionsHelp}</p>
-                         </div>
+                            {/* Functional update: the transcript lands in an async callback,
+                                so a closed-over `preferences` would drop concurrent edits. */}
+                            <VoiceInput
+                                language={language}
+                                onBusyChange={setIsVoiceBusy}
+                                onTextGenerated={(text) => setPreferences((prev) => ({ ...prev, userInstructions: prev.userInstructions ? `${prev.userInstructions} ${text}` : text }))}
+                                guideText={txt.desiredEnvPrompt}
+                            />
+                          </div>
+                          <p className="text-xs text-stone-400 mt-2 ml-1">{txt.userInstructionsHelp}</p>
                        </div>
                     </div>
                   </details>
@@ -2211,19 +2706,37 @@ const App: React.FC = () => {
 
                 <section className="rounded-3xl border border-indigo-100 bg-white/80 px-6 py-5 shadow-sm" aria-live="polite">
                   {experienceStatus === 'running' ? (
-                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                      <div>
-                        <p className="font-bold text-stone-800">
-                          {experienceRemaining <= EXPERIENCE_FADE_SECONDS
-                            ? (language === 'zh' ? '环境正在渐降至零' : 'The ambience is fading to zero')
-                            : (language === 'zh' ? '环境体验进行中' : 'Ambience experience in progress')}
-                        </p>
-                        <p className="mt-1 text-sm text-stone-500">
-                          {language === 'zh' ? '体验将在倒计时结束时自动停止。' : 'The experience stops automatically when the countdown ends.'}
-                        </p>
+                    <div className="flex flex-col gap-4">
+                      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                        <div>
+                          <p className="font-bold text-stone-800">
+                            {experienceRemaining <= EXPERIENCE_FADE_SECONDS
+                              ? (language === 'zh' ? '环境正在渐降至零' : 'The ambience is fading to zero')
+                              : (language === 'zh' ? '环境体验进行中' : 'Ambience experience in progress')}
+                          </p>
+                          <p className="mt-1 text-sm text-stone-500">
+                            {language === 'zh' ? '体验将在倒计时结束时自动停止。' : 'The experience stops automatically when the countdown ends.'}
+                          </p>
+                        </div>
+                        <div className="font-mono text-3xl font-black tabular-nums text-indigo-700">
+                          {Math.floor(experienceRemaining / 60)}:{String(experienceRemaining % 60).padStart(2, '0')}
+                        </div>
                       </div>
-                      <div className="font-mono text-3xl font-black tabular-nums text-indigo-700">
-                        {Math.floor(experienceRemaining / 60)}:{String(experienceRemaining % 60).padStart(2, '0')}
+                      {/* The explicit exit. Until this existed, a participant who
+                          was finished before the countdown had only "keep waiting"
+                          or the emergency stop; in practice they pressed Save,
+                          which discards the settling stretch instead of ending it.
+                          Routed through concludeExperience so it is byte-identical
+                          to the countdown-reaches-zero path apart from the reason. */}
+                      <div className="border-t border-indigo-100 pt-4">
+                        <button
+                          type="button"
+                          onClick={() => concludeExperience('user_ended')}
+                          className="w-full rounded-full bg-indigo-600 px-6 py-3 font-bold text-white shadow-sm transition-colors hover:bg-indigo-700 sm:w-auto"
+                        >
+                          {txt.btnEndExperience}
+                        </button>
+                        <p className="mt-2 text-xs leading-relaxed text-stone-500">{txt.btnEndExperienceHint}</p>
                       </div>
                     </div>
                   ) : (
@@ -2231,34 +2744,52 @@ const App: React.FC = () => {
                       <p className="text-xl font-black text-stone-800">
                         {experienceEndReason === 'stopped'
                           ? (language === 'zh' ? '环境体验已停止。' : 'The ambience experience has stopped.')
-                          : (language === 'zh' ? '环境体验已结束。' : 'The ambience experience has ended.')}
+                          : experienceEndReason === 'user_ended'
+                            ? txt.experienceEndedByUser
+                            : (language === 'zh' ? '环境体验已结束。' : 'The ambience experience has ended.')}
                       </p>
                       <p className="mt-1 text-sm text-stone-500">
                         {language === 'zh' ? '灯光、风和声音均已归零。' : 'Light, airflow, and sound are now at zero.'}
                       </p>
                     </div>
                   )}
+                  {/* 阶段 3 的采集指示。这一段此前完全没有任何界面反馈：
+                      settlingSampleCount 一直在被 setState，却从未被渲染，
+                      被试因此以为体验期间没有在测生理数据。 */}
+                  {physiologyCaptureEnabled && (
+                    <CaptureIndicator
+                      className="mt-4"
+                      language={language}
+                      phase="settling"
+                      connected={captureConnected}
+                      state={experienceStatus === 'running' ? 'recording' : 'done'}
+                      beats={settlingSampleCount}
+                      seconds={settlingElapsedSeconds}
+                      showNote
+                    />
+                  )}
                 </section>
 
-                {/* FIX1: auto, READ-ONLY post-session recovery card. Rendered only
-                    when the LLM-free recovery contrast is meaningful. It never drives
-                    hardware and never changes the analysis result or enable flags. */}
-                {recoverySummary && recoverySummary.line && (
-                  <section
-                    className="rounded-3xl border border-emerald-100 bg-emerald-50/60 px-6 py-5 shadow-sm"
-                    aria-live="polite"
-                  >
-                    <h3 className="text-sm font-bold uppercase tracking-widest text-emerald-600">
-                      {txt.recoveryCardTitle}
-                    </h3>
-                    <p className="mt-2 text-lg font-medium leading-relaxed text-stone-700">
-                      {recoverySummary.line}
-                    </p>
-                  </section>
-                )}
+                {/* The one-line read-only recovery card that used to live here is
+                    gone. It was the ONLY thing the participant got after an
+                    experience, and it showed a single sentence when the contrast
+                    happened to be computable and absolutely nothing otherwise. The
+                    same sentence is now section 1 of the full report below, next to
+                    the numbers it was derived from, the window it came from, and —
+                    when it could not be computed — the reason. `recoverySummary`
+                    itself is unchanged and still feeds that report. */}
 
-                {/* Collapsible Device Simulator Section - Glassmorphism */}
-                <div className="bg-white/70 backdrop-blur-xl rounded-[2.5rem] border border-white/60 shadow-[0_8px_32px_rgba(255,255,255,0.5)] overflow-hidden">
+                {/* Collapsible Device Simulator Section - Glassmorphism.
+                    R5: when SHOW_DEVICE_SIMULATOR is false the whole shell is hidden with
+                    display:none instead of being unmounted — <DeviceSimulator> below stays
+                    in the tree so serial writes, BLE writes, <audio> playback, the reset
+                    command and the 5-minute fade-out all keep running. */}
+                <div
+                  className={showSimulatorShell ? 'bg-white/70 backdrop-blur-xl rounded-[2.5rem] border border-white/60 shadow-[0_8px_32px_rgba(255,255,255,0.5)] overflow-hidden' : undefined}
+                  style={showSimulatorShell ? undefined : { display: 'none' }}
+                  aria-hidden={showSimulatorShell ? undefined : true}
+                >
+                   {showSimulatorShell && (
                    <div
                      className="flex items-center justify-between p-8 cursor-pointer hover:bg-white/30 transition-colors"
                      onClick={() => setIsSimulatorOpen(!isSimulatorOpen)}
@@ -2272,6 +2803,7 @@ const App: React.FC = () => {
                          <svg className={`w-8 h-8 transform transition-transform duration-300 ${isSimulatorOpen ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" /></svg>
                       </button>
                    </div>
+                   )}
 
                    <div className={`transition-all duration-700 ease-in-out border-t border-white/40 ${isSimulatorOpen ? 'max-h-[1400px] opacity-100 p-8' : 'max-h-0 opacity-0 p-0 overflow-hidden'}`}>
                        <React.Suspense fallback={<div className="p-8 text-center text-sm text-stone-400">{language === 'zh' ? '正在加载环境控制面板…' : 'Loading environment controls…'}</div>}>
@@ -2295,11 +2827,66 @@ const App: React.FC = () => {
                           onResendBle={handleResendBle}
                           isResetting={isResetting}
                           onResetSent={() => setIsResetting(false)}
+                          crossfadeSrc={generatedTrackSrc}
                         />
                        </React.Suspense>
                    </div>
                 </div>
 
+                {/* B2 researcher-facing status. Only ever rendered when the
+                    runtime-generation flag is on, i.e. never in a real
+                    participant session. Deliberately OUTSIDE the simulator
+                    shell above: that shell is display:none whenever
+                    SHOW_DEVICE_SIMULATOR is false, which would swallow this
+                    status line even though the flag is on. */}
+                {runtimeGenerationEnabled && generationStatus !== 'idle' && (
+                  <div className="mt-4 text-xs text-stone-400 text-center">
+                    {generationStatus === 'running'
+                      ? (language === 'zh'
+                          ? '本地正在为该声景类别生成音轨（后台进行，不打断当前体验）…'
+                          : 'Generating a soundscape for this category locally (in the background; the current experience is not interrupted)…')
+                      : generationStatus === 'ready'
+                        ? (language === 'zh'
+                            ? '已交叉淡入新生成的音轨。该音轨尚未经人工审听，仅供研究者自测。'
+                            : 'Crossfaded to the newly generated track. It has not been reviewed by a person and is for researcher self-testing only.')
+                        : (language === 'zh'
+                            ? '本轮未生成可用音轨（未通过自动安全筛查或引擎不可用），继续使用最接近的本地音轨。'
+                            : 'No usable track was generated this round (it failed the automated safety screen, or the engine was unavailable); the nearest local track continues to play.')}
+                  </div>
+                )}
+
+                {/* POST-EXPERIENCE REPORT.
+                    Once the experience is over the main column stops being the
+                    generation-time view (an explanation the participant has to opt
+                    into by pressing a button) and becomes the report for the round
+                    that just happened, open by default.
+
+                    It is the SAME component and the SAME four sections — the report
+                    is `mode='post-experience'` plus a `recovery` payload, not a
+                    second implementation of the explanation. Section 1 renders the
+                    settling stretch, the settling-vs-reflection contrast, the window
+                    boundaries and, when there is no contrast, why there is none.
+
+                    No trend chart is drawn anywhere in it, deliberately:
+                    physiology_state carries per-phase summaries and z values with no
+                    time series (stripWindows removes the window arrays before the
+                    response is assembled), so any line over time would be drawn from
+                    points that do not exist. */}
+                {experienceStatus === 'ended' ? (
+                  <React.Suspense fallback={<div className="rounded-3xl bg-white/70 p-8 text-center text-sm text-stone-400">{language === 'zh' ? '正在整理这一轮的报告…' : 'Assembling this round\u2019s report…'}</div>}>
+                    <div className="space-y-4">
+                      <p className="px-2 text-sm leading-relaxed text-stone-500">{txt.reportLead}</p>
+                      <ExplanationView
+                        result={aiResult}
+                        language={language}
+                        mode="post-experience"
+                        recovery={reportRecovery}
+                        title={txt.reportTitle}
+                      />
+                    </div>
+                  </React.Suspense>
+                ) : (
+                <>
                 {/* Standalone Explanation Button - Softer Look - CENTERED & BIGGER */}
                 <div className="flex justify-center w-full mt-4">
                     <button
@@ -2336,6 +2923,8 @@ const App: React.FC = () => {
                     language={language}
                   />
                   </React.Suspense>
+                )}
+                </>
                 )}
 
                 {/* Negotiation / Adjust Button - REDESIGNED: Larger, Softer, Central */}

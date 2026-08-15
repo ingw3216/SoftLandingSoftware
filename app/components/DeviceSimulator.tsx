@@ -13,9 +13,20 @@ interface DeviceSimulatorProps {
   onResendBle?: () => void; // Callback for manual resend
   isResetting: boolean;   // From App.tsx, triggers sending a reset command
   onResetSent: () => void; // Callback to App.tsx when reset command is sent
+  // B2: an absolute URL for a soundscape that finished generating AFTER the
+  // experience already started on the fallback track. Null/undefined in every
+  // other case, including whenever runtime generation is off — which is the
+  // default — so this prop changes nothing about the existing behaviour.
+  crossfadeSrc?: string | null;
 }
 
-const DeviceSimulator: React.FC<DeviceSimulatorProps> = ({ params, preferences, language, sensoryLoad, strategy, bleCharacteristic, serialWriter, onResendBle, isResetting, onResetSent }) => {
+// Crossfade length. Long enough that the swap is a change of scenery rather
+// than an event: a hard cut, or a fade short enough to be perceived as one, is
+// exactly the kind of transient the whole soundscape design avoids.
+const CROSSFADE_MS = 2500;
+const CROSSFADE_TICK_MS = 50;
+
+const DeviceSimulator: React.FC<DeviceSimulatorProps> = ({ params, preferences, language, sensoryLoad, strategy, bleCharacteristic, serialWriter, onResendBle, isResetting, onResetSent, crossfadeSrc = null }) => {
   // 1. Safety Check: If params is missing/null, don't crash.
   if (!params) {
       return <div className="p-4 text-center text-stone-400">Waiting for parameters...</div>;
@@ -31,7 +42,20 @@ const DeviceSimulator: React.FC<DeviceSimulatorProps> = ({ params, preferences, 
   const { enableLight, enableWind, enableSound } = preferences;
   const txt = getTexts(language);
 
+  // Two physical <audio> elements so one track can fade out while another fades
+  // in. `audioRef` is a POINTER at whichever of the two is currently live; all
+  // the pre-existing playback code keeps talking to `audioRef.current` exactly
+  // as it did when there was only one element.
+  const channelARef = useRef<HTMLAudioElement | null>(null);
+  const channelBRef = useRef<HTMLAudioElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const crossfadeTimerRef = useRef<number | null>(null);
+  const crossfadeAbortRef = useRef<(() => void) | null>(null);
+  // Once a generated clip has been faded in, it — not params.sound.track — is
+  // what should be playing. Cleared as soon as a new analysis proposes a
+  // different track, so a stale generated clip can never outlive its round.
+  const [overrideTrackSrc, setOverrideTrackSrc] = useState<string | null>(null);
+  const requestedTrackRef = useRef<string>(sound.track);
   const [isPlaying, setIsPlaying] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
   const isWritingRef = useRef(false); // Lock for BLE operations
@@ -253,8 +277,20 @@ const DeviceSimulator: React.FC<DeviceSimulatorProps> = ({ params, preferences, 
     }
   }, [isResetting, serialWriter, bleCharacteristic, onResetSent]);
 
+  // A new analysis proposing a different track retires any generated clip that
+  // was faded in for the previous round.
+  useEffect(() => {
+    if (requestedTrackRef.current !== sound.track) {
+      requestedTrackRef.current = sound.track;
+      setOverrideTrackSrc(null);
+    }
+  }, [sound.track]);
+
   // --- Audio Logic ---
   useEffect(() => {
+    // React assigns element refs before effects run, so both channels exist by
+    // now; point at channel A the first time through.
+    if (!audioRef.current) audioRef.current = channelARef.current;
     if (!audioRef.current) return;
 
     const targetVolume = Number.isFinite(sound.volume) ? Math.max(0, Math.min(1, sound.volume)) : 0.5;
@@ -266,7 +302,9 @@ const DeviceSimulator: React.FC<DeviceSimulatorProps> = ({ params, preferences, 
     const isExternal = sound.track.startsWith('http');
     // Use backend server (port 3001) for local files to ensure new downloads are accessible immediately
     // Fallback to relative path if backend is down is not handled here, assumes backend is running.
-    const trackPath = isExternal ? sound.track : `http://localhost:3001/audios/${sound.track}`;
+    // overrideTrackSrc (a generated clip already faded in) takes precedence.
+    const trackPath = overrideTrackSrc
+      || (isExternal ? sound.track : `http://localhost:3001/audios/${sound.track}`);
 
     const currentSrcPath = audioRef.current.getAttribute('src');
     if (currentSrcPath !== trackPath) {
@@ -298,14 +336,117 @@ const DeviceSimulator: React.FC<DeviceSimulatorProps> = ({ params, preferences, 
     }
     // Optimization: Use JSON.stringify to prevent unnecessary audio resets on render
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [JSON.stringify(sound), enableSound]);
+  }, [JSON.stringify(sound), enableSound, overrideTrackSrc]);
+
+  // --- B2: crossfade to a late-arriving generated track ---------------------
+  // Linear 2.5 s equal-gain fade between the two channels. Deliberately linear
+  // rather than equal-power: the two tracks are uncorrelated ambiences, and the
+  // failure mode that matters here is a momentary LOUD spot in the middle of
+  // the fade, which an equal-power law would produce and a linear one will not.
+  const crossfadeTo = (newSrc: string) => {
+    const from = audioRef.current;
+    const to = from === channelARef.current ? channelBRef.current : channelARef.current;
+    if (!from || !to || !newSrc) return;
+    if (from.getAttribute('src') === newSrc) return;
+
+    if (crossfadeTimerRef.current !== null) {
+      window.clearInterval(crossfadeTimerRef.current);
+      crossfadeTimerRef.current = null;
+    }
+
+    const targetVolume = enableSound
+      ? (Number.isFinite(sound.volume) ? Math.max(0, Math.min(1, sound.volume)) : 0.5)
+      : 0;
+    const startVolume = from.volume;
+
+    to.src = newSrc;
+    to.loop = true;
+    to.volume = 0;
+    to.playbackRate = from.playbackRate;
+
+    // If the incoming media errors out mid-fade (404, decode failure) the fade
+    // must be undone, not completed: completing it would fade the working
+    // fallback track down to silence and leave nothing playing.
+    const abort = () => {
+      if (crossfadeTimerRef.current !== null) {
+        window.clearInterval(crossfadeTimerRef.current);
+        crossfadeTimerRef.current = null;
+      }
+      crossfadeAbortRef.current = null;
+      to.pause();
+      to.removeAttribute('src');
+      from.volume = startVolume;
+      if (enableSound && from.paused) from.play().catch(() => {});
+    };
+    crossfadeAbortRef.current = abort;
+
+    const finish = () => {
+      if (crossfadeTimerRef.current !== null) {
+        window.clearInterval(crossfadeTimerRef.current);
+        crossfadeTimerRef.current = null;
+      }
+      crossfadeAbortRef.current = null;
+      from.pause();
+      from.currentTime = 0;
+      to.volume = targetVolume;
+      audioRef.current = to;
+      setOverrideTrackSrc(newSrc);
+      setIsPlaying(!to.paused);
+    };
+
+    const startFade = () => {
+      const startedAt = Date.now();
+      crossfadeTimerRef.current = window.setInterval(() => {
+        const progress = Math.min(1, (Date.now() - startedAt) / CROSSFADE_MS);
+        from.volume = Math.max(0, startVolume * (1 - progress));
+        to.volume = Math.max(0, targetVolume * progress);
+        if (progress >= 1) finish();
+      }, CROSSFADE_TICK_MS);
+    };
+
+    const playPromise = to.play();
+    if (playPromise !== undefined) {
+      playPromise.then(startFade).catch(error => {
+        // Autoplay blocked, or the generated file is unreachable. Abandon the
+        // swap silently and leave the fallback track exactly as it was — a
+        // failed upgrade must never interrupt an experience in progress.
+        console.warn('Crossfade aborted; keeping the current track.', error);
+        abort();
+      });
+    } else {
+      startFade();
+    }
+  };
+
+  useEffect(() => {
+    if (!crossfadeSrc) {
+      // App.tsx clears the generated source at the start of every new analysis.
+      // Retiring the override here (rather than only when the fallback track
+      // name changes) closes the case where two consecutive rounds resolve to
+      // the SAME fallback track for DIFFERENT categories — without this, round
+      // one's generated clip would keep playing through round two.
+      setOverrideTrackSrc(null);
+      return;
+    }
+    if (crossfadeSrc === overrideTrackSrc) return;
+    crossfadeTo(crossfadeSrc);
+    // Only the arrival of a NEW generated source starts a fade; volume and rate
+    // changes are handled by the main audio effect on whichever channel is live.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [crossfadeSrc]);
 
   useEffect(() => {
     return () => {
-        if(audioRef.current) {
-            audioRef.current.pause();
-            audioRef.current.src = "";
+        if (crossfadeTimerRef.current !== null) {
+            window.clearInterval(crossfadeTimerRef.current);
+            crossfadeTimerRef.current = null;
         }
+        [channelARef.current, channelBRef.current].forEach(element => {
+            if (element) {
+                element.pause();
+                element.src = "";
+            }
+        });
     };
   }, []);
 
@@ -341,7 +482,16 @@ const DeviceSimulator: React.FC<DeviceSimulatorProps> = ({ params, preferences, 
 
   return (
     <div className="mt-8">
-      <audio ref={audioRef} loop crossOrigin="anonymous" onError={() => setAudioError("Audio file not found")} />
+      {/* Two channels so a late-arriving generated track can crossfade in
+          instead of cutting. Channel B stays silent and src-less unless a
+          crossfade actually happens. */}
+      <audio ref={channelARef} loop crossOrigin="anonymous" onError={() => setAudioError("Audio file not found")} />
+      <audio
+        ref={channelBRef}
+        loop
+        crossOrigin="anonymous"
+        onError={() => crossfadeAbortRef.current?.()}
+      />
 
       {/* Top Info Section: proposed sensory load & strategy */}
       <div className="bg-white/80 rounded-3xl border border-white/50 p-8 mb-8 shadow-sm flex flex-col md:flex-row items-center justify-between gap-10">

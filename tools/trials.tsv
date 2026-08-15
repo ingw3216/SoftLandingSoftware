@@ -1,0 +1,31 @@
+# Stable Audio 3 试听批次配置
+#
+# 每行一个试验。以 # 开头的行和空行会被忽略。
+# 字段用【Tab】分隔（不是空格），共 7 列：
+#   id  prompt  negative_prompt  seconds  steps  cfg  seed
+#
+# 说明：
+#   id      输出文件名（不含扩展名），建议带轮次前缀便于对比
+#   seconds 时长，最长 120。试听阶段建议 30，定稿再拉长
+#   steps   采样步数。8=默认最快，16=更精细，24=收益递减
+#   cfg     提示词贴合度。1.0=默认最自然，3~5=更听话但可能生硬
+#   seed    固定住才能做 A/B 对比。想换一批听感就整列改成别的数
+#   negative_prompt 留一个 - 表示不用
+#
+# ── 第一轮：五个方向，参数完全一致，只比提示词 ──────────────────────────────
+# 目的是先定风格方向。听完告诉我哪个（或哪几个）方向对，我再针对性细调。
+#
+A1-nature	calm ocean waves lapping on a distant shore, soft wind, wide stereo field, no music	sudden transients, percussion, speech, sharp attack, music	30	16	1.0	4242
+A2-drone	warm analog synth pad, slow evolving drone, deep and still, no rhythm, no melody	percussion, drums, rhythm, beat, speech, sudden transients	30	16	1.0	4242
+A3-tonal	tibetan singing bowl resonating slowly in a large quiet hall, long decay, sparse	percussion, drums, speech, sudden attack, fast notes	30	16	1.0	4242
+A4-breath	very slow swelling ambient texture, gentle rise and fall every ten seconds, breathing pace, soft	percussion, drums, speech, sudden transients, fast modulation	30	16	1.0	4242
+A5-hybrid	soft ambient pad with distant forest atmosphere, faint birds far away, warm and slow	percussion, drums, speech, loud birds, sudden transients	30	16	1.0	4242
+#
+# ── 第二轮：先注释掉。定了方向后，把上面五行注释掉，取消下面的注释 ──────────
+# 同一个提示词扫参数，看 steps 和 cfg 对听感的影响。记得把 PROMPT 换成你选中的那条。
+#
+#B1-s8c1	<把选中的提示词粘到这里>	<对应的 negative>	30	8	1.0	4242
+#B2-s16c1	<同上>	<同上>	30	16	1.0	4242
+#B3-s24c1	<同上>	<同上>	30	24	1.0	4242
+#B4-s16c3	<同上>	<同上>	30	16	3.0	4242
+#B5-s16c5	<同上>	<同上>	30	16	5.0	4242

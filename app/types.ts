@@ -139,6 +139,23 @@ export interface SoundQuery {
   reason: string;
 }
 
+// Diagnostic twin of `sensory_intent_rule`: which of four genuinely different
+// situations produced the resolved preset. Not read by any mapping step; it
+// exists so a research-log line can be classified without parsing prose.
+export type PresetResolutionOutcome =
+  | 'grounded'
+  | 'model_proposed_default'
+  | 'preset_absent'
+  | 'evidence_rejected';
+
+export interface PresetResolutionTrace {
+  outcome: PresetResolutionOutcome;
+  model_preset: string | null;
+  model_preset_evidence: string;
+  resolved_preset: string;
+  evidence_verified: boolean;
+}
+
 export interface MappingTrace {
   input_basis: string;
   model_rule: string;
@@ -150,6 +167,129 @@ export interface MappingTrace {
   sound_rule: string;
   evidence_ids: string[];
   applied_constraints: string[];
+  // Optional for back-compat with saved sessions that predate the field.
+  preset_resolution?: PresetResolutionTrace;
+}
+
+// --- SUMMARY-V2: structured provenance ------------------------------------
+
+// The seven addressable outputs. Exactly one of them — `breath_pacer` — can be
+// reached by the physiological chain; the other six never read physiology.
+export type CausalOutput =
+  | 'light_color'
+  | 'light_brightness'
+  | 'wind_range'
+  | 'sound_track'
+  | 'sound_volume'
+  | 'playback_speed'
+  | 'breath_pacer';
+
+export type CausalChainId = 'narrative' | 'physiology';
+
+// narrative_evidence = a verbatim span the user wrote; physiology = the
+// within-subject contrast; preset_constant = a number copied out of the evidence
+// base; user_bound = the participant's own limit/toggle decided it outright;
+// default = nothing selected it.
+export type CausalDriverType =
+  | 'narrative_evidence'
+  | 'physiology'
+  | 'preset_constant'
+  | 'user_bound'
+  | 'default';
+
+// A0. Who chose the min/max a preset fraction was mapped into.
+//   system_default  every bound still equals the value shipped in
+//                   App.tsx DEFAULT_PREFERENCES — the participant set nothing
+//   user_adjusted   at least one bound differs from that default
+// The old UI claimed "the range you set" unconditionally, which was false in
+// every ordinary participant round. Optional for back-compat with saved sessions
+// recorded before the field existed.
+export type BoundsSource = 'system_default' | 'user_adjusted';
+
+export interface CausalLink {
+  output: CausalOutput;
+  chain: CausalChainId;
+  driver_type: CausalDriverType;
+  driver_value: string | number;
+  evidence_span: string;
+  // Present when a preset fraction was lerped into a pair of hard limits. Who
+  // set those limits is bounds_source — do not render one without the other.
+  bounds: { min: number; max: number } | null;
+  bounds_source?: BoundsSource | null;
+  note: string; // rendered in request.language; the UI renders from the enums
+}
+
+export interface CausalChain {
+  version: 'causal-chain-v1';
+  chains: {
+    narrative: {
+      id: 'narrative';
+      active: boolean;
+      grounded: boolean;
+      evidence_span: string;
+      preset_id: string;
+      preset_label: string;
+      scene_family: SceneFamily;
+      outputs: CausalOutput[];
+      evidence_ids: string[];
+    };
+    physiology: {
+      id: 'physiology';
+      active: boolean;
+      reason: PhysiologyInfluenceReason;
+      outputs: CausalOutput[];
+      // A standing property of the code, not of this particular round.
+      never_reaches: CausalOutput[];
+      evidence_ids: string[];
+    };
+  };
+  links: CausalLink[];
+}
+
+// The two "physiology changed nothing" cases the study must tell apart are
+// separate codes: `user_override_bypassed_physiology` (the participant cut the
+// path) vs `z_below_threshold` (the path was live, the contrast did not cross).
+export type PhysiologyInfluenceReason =
+  | 'no_physiology_captured'
+  | 'user_override_bypassed_physiology'
+  | 'z_below_threshold'
+  | 'direction_not_actionable'
+  | 'hold_matched_default'
+  | 'meaningful_change_slowed_pace'
+  | 'held_previous_pace';
+
+export type PacerDecision = 'slowest' | 'hold' | 'neutral' | 'not_derived';
+
+export interface PhysiologyInfluence {
+  // True only when the resolved breath differs from the breath the device would
+  // have used with no physiology at all — not merely when a pacer branch ran.
+  applied: boolean;
+  target: 'breath_pacer' | null;
+  reason: PhysiologyInfluenceReason;
+  detail: string;
+  pacer_decision: PacerDecision;
+  override_active: boolean;
+  resolved_breath: BreathParams | null;
+  default_breath: BreathParams;
+  unaffected_outputs: CausalOutput[];
+  contrast: {
+    method: PhysiologyContrast['method'];
+    direction: PhysiologyDirection;
+    zLnRmssd: number | null;
+    zHeartRate: number | null;
+    threshold: number;
+  } | null;
+  evidence_ids: string[];
+}
+
+// One resolved entry of `evidence_catalog` in the evidence base. The catalog has
+// existed since v1 and no code read it until summary-v2.
+export interface EvidenceReference {
+  id: string;
+  citation: string;
+  doi: string | null;
+  url: string | null;
+  supports: string;
 }
 
 export interface NarrativeEvidence {
@@ -235,9 +375,37 @@ export interface EvidenceFusion {
     | 'converging_activation_evidence'
     | 'converging_low_activation_evidence'
     | 'conflicting_evidence'
+    // v6: a stated moderate/high activation level against a bodily trajectory
+    // that never left its own baseline band. v5 had no rule for this pair and
+    // dropped it into `mixed_or_ambiguous`. It is neither a conflict (nothing
+    // moved the other way) nor a convergence (nothing moved at all); the name
+    // states both observations without ranking one above the other.
+    | 'stated_activation_without_bodily_change'
     | 'mixed_or_ambiguous';
   certainty: 'tentative' | 'limited';
   requiresUserConfirmation: boolean;
+  // Diagnostic only: `mixed_or_ambiguous` is the else-branch of the rule table
+  // and covers two very different situations. `activation_unstated` in
+  // particular means "there was nothing to compare", NOT "the two conflict".
+  // Optional for back-compat with saved sessions that predate the field.
+  resolution_reason?:
+    | 'narrative_only_no_physiology'
+    | 'physiology_quality_insufficient'
+    | 'converging_activation'
+    // v5-only value. Retained so saved v5 sessions still type-check and render.
+    | 'converging_low_activation'
+    // v6 split of the above: movement toward the calmer side vs no detected
+    // movement at all. Same status, different evidence.
+    | 'converging_low_activation_toward_calm'
+    | 'converging_low_activation_no_bodily_change'
+    | 'conflict'
+    // v6: paired with status `stated_activation_without_bodily_change`.
+    | 'stated_activation_bodily_change_absent'
+    | 'activation_unstated'
+    | 'bodily_trajectory_indeterminate'
+    // v6: unreachable in practice (every level x direction pair now has a rule);
+    // kept as a defensive fallback so an unexpected value is never absorbed.
+    | 'unmatched_combination';
 }
 
 export type SceneFamily = 'refuge' | 'water' | 'prospect' | 'neutral';
@@ -262,6 +430,11 @@ export interface SensoryPreset {
   evidence_ids: string[];
   rationale_effect: string;
   rationale_scene: string;
+  // English copies of the two rationale strings. Optional because they are a
+  // purely additive display field: a preset without them falls back to the
+  // Chinese text rather than rendering a blank section.
+  rationale_effect_en?: string;
+  rationale_scene_en?: string;
 }
 
 // R2 (retrieval layer): one of the 12 closed-list soundscape category ids, or
@@ -320,6 +493,40 @@ export interface SoundSelection {
   evidence: string;
 }
 
+// A1. The model may only say WHICH THIRD of a preset's band the participant
+// asked for; the band itself stays an evidence-base constant and the model never
+// emits a number. 'unspecified' is NOT a synonym for 'mid': it is the
+// no-evidence case and maps back to the pre-A1 value.
+export type IntensityLevel = 'low' | 'mid' | 'high' | 'unspecified';
+export type IntensityChannel = 'brightness' | 'airflow' | 'volume';
+
+// Mirrors PresetResolutionOutcome: the three non-'grounded' outcomes all resolve
+// to 'unspecified', i.e. to the value the pre-A1 code produced.
+export type IntensityResolutionOutcome =
+  | 'grounded'
+  | 'unspecified'
+  | 'level_absent'
+  | 'evidence_rejected';
+
+export interface IntensityDerivation {
+  level: IntensityLevel;
+  evidence: string;
+  grounded: boolean;
+  resolution?: IntensityResolutionOutcome;
+  model_claim?: { level: string | null; evidence: string };
+}
+
+// A2. Colour temperature, resolved by the same verbatim-span test.
+export type ColorTone = 'warm' | 'neutral' | 'cool' | 'unspecified';
+
+export interface ColorToneDerivation {
+  tone: ColorTone;
+  evidence: string;
+  grounded: boolean;
+  resolution?: IntensityResolutionOutcome;
+  model_claim?: { tone: string | null; evidence: string };
+}
+
 export interface SensoryIntent {
   // Preset-based shape (R1).
   presetId: string;
@@ -332,11 +539,31 @@ export interface SensoryIntent {
   sound_scene_evidence: string;
   requested_color: string | null;
   requested_color_evidence: string;
+  // A2: colour TEMPERATURE, the closed-enum companion to requested_color for
+  // wishes that describe warmth/coolness without naming a colour. An explicit
+  // requested_color hex still wins. Optional for back-compat.
+  color_tone?: ColorTone;
+  color_tone_evidence?: string;
+  // A1: which third of the preset's own band each channel was placed in.
+  // 'unspecified' reproduces the pre-A1 value exactly (see LEGACY_BAND_POSITION
+  // in analysisEngine.js). Optional for back-compat.
+  intensity?: Record<IntensityChannel, IntensityLevel>;
   requested_track: string;
   requested_track_evidence: string;
   avoid: string[];
   derivation: {
-    preset: { id: string; evidence: string; grounded: boolean };
+    preset: {
+      id: string;
+      evidence: string;
+      grounded: boolean;
+      // Diagnostic only (see resolvePreset). Optional for back-compat.
+      resolution?: PresetResolutionOutcome;
+      model_claim?: { preset: string | null; preset_evidence: string };
+    };
+    // A1/A2: the per-channel record the "your words -> what they changed" table
+    // is rendered from. `grounded` is the only field the mapping trusts.
+    intensity?: Record<IntensityChannel, IntensityDerivation>;
+    color_tone?: ColorToneDerivation;
     avoid: Array<{ value: string; evidence: string }>;
   };
   // Back-compat: old saved sessions may carry the pre-R1 numeric knobs. These are
@@ -387,9 +614,112 @@ export interface AiResponse {
   sound_query: SoundQuery | null; // Keywords for finding external sound effects
   input_mode: InputMode;
   mapping_trace: MappingTrace;
+  // SUMMARY-V2: does the physiological path reach ANY hardware parameter this
+  // round, and if not, which of the two "nothing happened" cases was it.
+  // Optional for back-compat with saved sessions that predate summary-v2.
+  physiology_influence?: PhysiologyInfluence;
+  // SUMMARY-V2: one link per addressable output, tagged with its chain.
+  causal_chain?: CausalChain;
+  // SUMMARY-V2: this round's evidence ids resolved to real catalog entries.
+  evidence_references?: EvidenceReference[];
   // R4: plain-language settling summary. Optional/null for back-compat with old
   // saved sessions that predate R4.
   settling_summary?: SettlingSummary | null;
   // Read-only compatibility for old saved sessions. New analyses do not emit it.
   stress_score?: number;
+}
+
+// --- RECOVERY-PERSIST: the settling phase, written into the session export ----
+//
+// WHY THIS TYPE EXISTS. `AiResponse.physiology_state.phases.settling` is
+// structurally always null in an exported session: `inputs.physiology` is a
+// snapshot taken at ANALYSIS time, which is before the multi-sensory experience
+// starts, so the settling phase has not happened yet. The recovery contrast that
+// the participant is actually shown after the experience lived only in React
+// state and was discarded on unmount. This record is the durable form of it.
+//
+// RAW SAMPLES ARE INCLUDED ON PURPOSE. See docs/fusion-policy-v5-to-v6.md and
+// the comment on App.tsx's buildRecoveryRecord for the size/fidelity tradeoff:
+// briefly, baseline and reflection are already exported per-beat, the derived
+// summary is only valid under the policy version that produced it, and this
+// project changes its analysis policy often enough that a summary-only export
+// could never be re-analysed.
+// Why a recovery `summary` is null, when it is. Promoted from a bare `string`
+// to a closed union so that (a) the report UI can be exhaustively checked at
+// compile time — a seventh reason cannot be added without also adding its
+// participant-facing sentence — and (b) an analyst reading the exported JSON has
+// the full vocabulary in one place. The six values are unchanged; only the type
+// is narrowed, so every existing record still validates.
+export type RecoveryUnavailableReason =
+  // The round ran in narrative-only mode: no intervals were recorded at all.
+  | 'not_hrv_mode'
+  // The quiet reference stretch never reached MIN_VALID_INTERVALS.
+  | 'baseline_insufficient'
+  // The narration stretch never reached MIN_VALID_INTERVALS.
+  | 'reflection_insufficient'
+  // The experience stretch never reached MIN_VALID_INTERVALS (usually: it was
+  // ended early).
+  | 'settling_insufficient'
+  // /api/recovery was called and did not return a usable payload.
+  | 'request_failed'
+  // The settling buffer was archived by the archive-before-clear guard without
+  // ever having been analysed.
+  | 'discarded_before_analysis';
+
+export interface SessionRecoveryRecord {
+  schemaVersion: 'recovery-export-v1';
+  // 'post_experience_auto'  the normal path: the experience ended and the
+  //                         read-only recovery contrast was fetched.
+  // 'discarded_buffer'      the settling buffer was about to be cleared without
+  //                         ever being analysed (see the archive-before-clear
+  //                         guard in App.tsx). Raw samples only; summary null.
+  source: 'post_experience_auto' | 'discarded_buffer';
+  capturedAt: string;
+  inputMode: InputMode;
+  // 'completed'  the countdown reached zero on its own.
+  // 'stopped'    the persistent emergency stop was pressed.
+  // 'user_ended' the participant pressed "end the experience and show the
+  //              report". Distinguished from 'completed' because the settling
+  //              stretch is then shorter than the nominal experience length by
+  //              an amount only this field records.
+  experienceEndReason: 'completed' | 'stopped' | 'user_ended' | null;
+  // Null when the settling phase never started.
+  settling: {
+    startedAt: string;
+    endedAt: string;
+    sampleCount: number;
+    samples: PhysiologySample[];
+  } | null;
+  // Pointer back to the reflection window the contrast was computed against.
+  // Its samples are NOT duplicated here — they are already in inputs.physiology.
+  reflectionWindow: {
+    startedAt: string | null;
+    endedAt: string | null;
+    sampleCount: number;
+  } | null;
+  // The /api/recovery response verbatim, including `measure` (z values, method,
+  // per-phase summaries). Null when the route was never called.
+  summary: RecoverySummaryPayload | null;
+  // Why `summary` is null, when it is. Every value has a participant-facing
+  // sentence in the post-experience report (translations `sumRecoveryUnavail*`);
+  // the report never shows a blank or an "unknown".
+  unavailableReason: RecoveryUnavailableReason | null;
+}
+
+// Structural mirror of services/geminiService.ts RecoverySummary, declared here
+// so the exported-session shape is describable without importing from services.
+export interface RecoverySummaryPayload {
+  direction: string;
+  hasRecovery: boolean;
+  line: string | null;
+  measure?: {
+    policy_version: string;
+    quality: string;
+    qualityReasons: string[];
+    contrast: PhysiologyContrast | null;
+    phases: {
+      reflection: PhysiologyPhaseSummary | null;
+      settling: PhysiologyPhaseSummary | null;
+    };
+  } | null;
 }

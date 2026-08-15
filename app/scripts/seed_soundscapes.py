@@ -7,58 +7,181 @@ SoftLanding classifies a user's wish into one of 12 closed-list soundscape
 categories and then deterministically retrieves the best LOCAL audio track. Some
 categories have no local track yet (coverage GAPS, e.g. meadow, summer_night,
 garden, breeze_trees, distant_thunder, neutral_bed, stream). This script fills
-those gaps by generating a few short, loopable clips per category with
-Stable Audio Open, writing them into ``public/audios/`` and printing JSON
-snippets to paste into ``knowledge/evidence-base.v1.json``
+those gaps by generating a few short, loopable clips per category with the
+LOCAL Stable Audio 3 Small engine (MLX backend), writing them into
+``public/audios/pending_review/<category>/`` and printing JSON snippets to paste
+into ``knowledge/evidence-base.v1.json``
 (``sensory_mapping.soundscape.sound_library`` and each category's
 ``local_tracks``).
 
-IMPORTANT
----------
-* Run this OFFLINE on a machine with Stable Audio Open installed. SoftLanding
-  does NOT generate audio at runtime -- the request path only ever *retrieves*
-  local files and flags missing categories as ``needs_generation``.
-* Stable Audio Open Small runs on CPU / Apple Silicon (Mac); the full
-  ``stabilityai/stable-audio-open-1.0`` benefits from a GPU. Either is fine here
-  because this is a one-off, offline seeding step.
-* Every generated clip MUST be human-reviewed before use with vulnerable
-  participants. The ``guardrail_check`` below is a scaffold, not a substitute for
-  a person listening to each file.
+Engine
+------
+The engine is NOT a Python library import. ``tools/install_stable_audio.sh``
+installs Stable Audio 3 Small into ``~/Tools/stable-audio-3`` (its own uv-managed
+venv, MLX backend, no PyTorch) and generates a launcher shell script at
+``tools/sa3`` that carries the machine's proxy environment. This script shells
+out to that launcher. Real CLI surface (confirmed against
+``tools/install_stable_audio.sh`` and ``docs/STABLE_AUDIO_SETUP.md``)::
 
-This module is intentionally import-light: torch / stable_audio_tools are only
-imported inside ``generate_clip`` so the file can be read, parsed and dry-run
-without any heavy dependency installed.
+    ./tools/sa3 --prompt "..." --negative-prompt "..." \
+                --dit sm-music --decoder same-s \
+                --seconds 30 --steps 16 --cfg 3 --seed 42 \
+                --out path/to/clip.wav
+
+Note that ``--cfg`` must be > 1.0 for ``--negative-prompt`` to do anything at
+all: at cfg 1.0 classifier-free guidance degenerates to the conditional branch
+only and the negative branch is never evaluated. Since the whole point of the
+negative prompt here is to suppress transients and vocals, the default cfg is
+raised above 1.0 deliberately.
+
+Review pipeline (this is an ETHICS boundary, not a nicety)
+----------------------------------------------------------
+1. This script writes to ``public/audios/pending_review/<category>/``.
+   ``GET /api/sounds`` lists TOP-LEVEL files only, so nothing in
+   ``pending_review/`` can ever be picked by the R2 retrieval layer.
+2. ``guardrail_check`` is an AUTOMATED screen (loudness / transients / speech).
+   Clips that fail are moved to ``pending_review/<category>/rejected/`` with the
+   reasons recorded in their sidecar JSON.
+3. Passing the automated screen is necessary but NOT sufficient. A person must
+   actually listen to every clip before it is used with vulnerable participants.
+   Only then does a human move the file up into ``public/audios/`` and paste the
+   snippet printed at the end of this run into the evidence base.
+
+This script never touches ``knowledge/evidence-base.v1.json`` itself.
+
+Dependencies
+------------
+Generation needs only the launcher (no Python packages). The guardrails need
+``numpy``; they additionally *prefer* ``pyloudnorm`` (authoritative ITU-R
+BS.1770 meter), ``librosa`` (onset strength) and ``soundfile`` (audio I/O), and
+fall back to self-contained implementations when those are absent. Missing
+dependencies produce a clear install hint, never a traceback.
+
+    python3 -m pip install numpy pyloudnorm librosa soundfile
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import shlex
+import shutil
+import stat
+import subprocess
 import sys
+import wave
+import zlib
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-# --- Configuration ---------------------------------------------------------
+# --- Paths -----------------------------------------------------------------
 
-# Model + reproducibility metadata written into every sidecar .json.
-MODEL_ID = "stabilityai/stable-audio-open-1.0"
-# Stable Audio Open Small (CPU/Mac friendly) alternative:
-#   "stabilityai/stable-audio-open-small"
-MODEL_VERSION = "stable-audio-open-1.0"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_DIR = os.path.dirname(SCRIPT_DIR)
+REPO_ROOT = os.path.dirname(APP_DIR)
 
-# Output directory (relative to the app root). The engine reads local tracks
-# from here via the server's /api/sounds listing.
-OUTPUT_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "public",
-    "audios",
-)
+# Where the engine launcher lives. ``tools/sa3`` is generated by
+# tools/install_stable_audio.sh at install time (it hard-codes this machine's
+# engine path + proxy env) and is therefore in .gitignore. Override with
+# STABLE_AUDIO_LAUNCHER when the engine lives elsewhere.
+DEFAULT_LAUNCHER = os.path.join(REPO_ROOT, "tools", "sa3")
+LAUNCHER = os.environ.get("STABLE_AUDIO_LAUNCHER") or DEFAULT_LAUNCHER
+
+# Human-review staging area. NOT served to the retrieval layer: /api/sounds
+# lists top-level files only.
+PENDING_REVIEW_DIR = os.path.join(APP_DIR, "public", "audios", "pending_review")
+# The reviewed library the retrieval layer actually reads (a human moves files
+# here by hand; this script never writes into it).
+LIBRARY_DIR = os.path.join(APP_DIR, "public", "audios")
+
+# --- Model / reproducibility metadata --------------------------------------
+# Written verbatim into every sidecar .json so a clip used in the paper can be
+# regenerated byte-for-byte. Values confirmed against docs/STABLE_AUDIO_SETUP.md
+# ("权重来源记录（供论文方法部分引用）").
+MODEL_ID = "stabilityai/stable-audio-3-optimized"
+MODEL_VERSION = "stable-audio-3-small"
+MODEL_BACKEND = "mlx"  # Apple Metal; no torch anywhere in the runtime path.
+DEFAULT_DIT = "sm-music"     # ambient beds; sm-sfx is the point-source model
+DEFAULT_DECODER = "same-s"   # sm-* pairs with same-s, medium with same-l
+
+# Sampling defaults. steps 8 is the engine default; 16 is visibly cleaner on
+# sustained ambience for ~2x the (already sub-realtime) cost. cfg > 1.0 is
+# REQUIRED for the negative prompt to be evaluated at all -- see module docstring.
+DEFAULT_STEPS = 16
+DEFAULT_CFG = 3.0
+
+# Applied to every clip. These are exactly the failure modes the guardrails
+# below screen for, stated to the sampler up front rather than only caught after.
+NEGATIVE_PROMPT = "vocals, speech, drums, sudden transients, sharp attack"
 
 CLIPS_PER_CATEGORY = 3
 TARGET_SECONDS = 30
-# A fixed base seed keeps the whole run reproducible; each clip uses BASE_SEED+n.
+# Fixed base seed keeps the whole run reproducible. The per-clip seed is derived
+# from (base, category id, clip index) with zlib.crc32 -- NOT the builtin hash(),
+# which is salted per process and would silently break reproducibility.
 BASE_SEED = 20260813
+SEED_MODULUS = 2 ** 31 - 1
+
+# Generation timeout per clip. Measured on M5/32GB: 30 s of audio takes ~4.3 s
+# once weights are resident, but a cold start has to load T5Gemma + the DiT
+# (15-30 s), and a first-ever run may still be lazily fetching weights.
+GEN_TIMEOUT_S = 600
+
+# --- Guardrail thresholds ---------------------------------------------------
+# The original scaffold named the three checks but carried no numbers. These are
+# the numbers, with the reasoning attached, because a threshold nobody can
+# justify is not a safety control.
+
+# Integrated loudness (ITU-R BS.1770 / EBU R128, LUFS).
+#   ceiling -14: the streaming-normalisation target. An ambience bed for someone
+#     in acute stress must sit BELOW ordinary music loudness, never above it.
+#   floor -35: below this the bed is inaudible over room noise at a comfortable
+#     playback volume, and the participant compensates by turning the system up
+#     -- which re-arms every transient in the clip. Too quiet is a safety issue,
+#     not just a quality one.
+LUFS_MIN = -35.0
+LUFS_MAX = -14.0
+
+# True peak ceiling (dBTP). -1.0 is the standard headroom allowance for lossy
+# re-encode and for consumer DACs' inter-sample overshoot. Also catches clipped
+# output from the decoder.
+TRUE_PEAK_MAX_DBTP = -1.0
+
+# Sample-domain clipping: any sample at/above this is treated as hard clipping.
+CLIP_SAMPLE_THRESHOLD = 0.999
+
+# Transients. onset_peak_ratio = max(onset strength) / median(onset strength).
+# A steady ambience (rain, surf, wind) has flux that hovers around its median;
+# a thunder crack, door slam or percussion hit is a multiple of it. 8.0 is
+# permissive enough for surf swell and ember pops, tight enough to catch a bang.
+ONSET_PEAK_RATIO_MAX = 8.0
+# Even sub-threshold transients should be RARE in a calming bed.
+TRANSIENT_EVENTS_PER_MIN_MAX = 6.0
+# A frame counts as a transient event only when its onset strength clears BOTH
+# an absolute-spread bar (median + k * MAD -- robust, so one huge spike cannot
+# raise its own detection threshold the way a mean/std rule would) AND a
+# multiplicative bar (m x median). The multiplicative bar is what stops a
+# near-stationary bed from tripping the counter: its MAD is tiny, so the
+# spread-based bar alone flags ordinary noise-floor wobble as an "event".
+TRANSIENT_MAD_K = 6.0
+TRANSIENT_MEDIAN_MULT = 2.5
+
+# Envelope discontinuity: largest rise in short-term RMS between adjacent
+# 400 ms windows (100 ms hop). A startle response is driven by the RATE of level
+# change, not the absolute level; 6 dB inside 100 ms is already noticeable.
+ENVELOPE_JUMP_MAX_DB = 6.0
+
+# Speech screen (coarse spectral heuristic -- see detect_speech_likelihood).
+SPEECH_BAND_RATIO_MAX = 0.55       # energy fraction inside 300-3400 Hz
+SPEECH_SYLLABIC_INDEX_MAX = 0.25   # 2-8 Hz modulation depth of that band
+SPEECH_MIN_DURATION_S = 1.0        # below this the heuristic is meaningless
+
+# Loop continuity is reported as a WARNING only: a discontinuity at the loop
+# point is a quality defect, and the clip is looped by the player, but it is not
+# by itself a safety failure -- a reviewer decides.
+LOOP_RMS_DELTA_WARN_DB = 6.0
 
 
 @dataclass
@@ -76,7 +199,7 @@ class Category:
 # Mirror of the 12 categories in
 # knowledge/evidence-base.v1.json -> sensory_mapping.soundscape.categories.
 # `is_gap=True` marks categories that currently have no local track and are the
-# ones this script is meant to fill.
+# ones this script is meant to fill (7 of 12).
 CATEGORIES: List[Category] = [
     Category("rain_window",
              "gentle steady rain on a window and roof, soft patter, no thunder, calm, seamless loopable ambience",
@@ -109,10 +232,39 @@ CATEGORIES: List[Category] = [
              "soft neutral nature ambience, gentle broadband green-noise wash, unobtrusive, loop"),
 ]
 
+# Tags copied from the evidence base so the paste-ready sound_library snippet is
+# actually correct instead of a placeholder the reviewer has to fill in by hand.
+CATEGORY_TAGS: Dict[str, Dict[str, Any]] = {
+    "rain_window": {"environment": "rain", "elements": ["rain", "patter"]},
+    "ocean_waves": {"environment": "water", "elements": ["waves", "surf"]},
+    "forest_birds": {"environment": "forest", "elements": ["birdsong", "leaves", "breeze"]},
+    "stream": {"environment": "water", "elements": ["stream", "trickle"]},
+    "meadow": {"environment": "meadow", "elements": ["breeze", "grass", "distant-birds"]},
+    "fireplace": {"environment": "hearth", "elements": ["crackle", "ember"]},
+    "summer_night": {"environment": "night", "elements": ["crickets", "breeze"]},
+    "distant_thunder": {"environment": "rain", "elements": ["rain", "distant-thunder"]},
+    "garden": {"environment": "garden", "elements": ["songbirds", "insects", "fountain"]},
+    "breeze_trees": {"environment": "wind", "elements": ["wind", "leaves"]},
+    "waterfall": {"environment": "water", "elements": ["cascade", "spray"]},
+    "neutral_bed": {"environment": "none", "elements": ["soft-nature-noise"]},
+}
+
+
+@dataclass
+class GenParams:
+    """Everything that goes into one sampler call (recorded in the sidecar)."""
+
+    dit: str = DEFAULT_DIT
+    decoder: str = DEFAULT_DECODER
+    steps: int = DEFAULT_STEPS
+    cfg: float = DEFAULT_CFG
+    negative_prompt: str = NEGATIVE_PROMPT
+    launcher: str = LAUNCHER
+
 
 @dataclass
 class GenResult:
-    """Return value of generate_clip (kept model-agnostic)."""
+    """Return value of generate_clip (kept engine-agnostic)."""
 
     path: str
     sample_rate: int
@@ -121,150 +273,726 @@ class GenResult:
     ok: bool = True
     error: Optional[str] = None
     warnings: List[str] = field(default_factory=list)
+    command: List[str] = field(default_factory=list)
+    duration_s: Optional[float] = None
 
 
-# --- Generation (STUB) -----------------------------------------------------
+class DependencyError(RuntimeError):
+    """A guardrail dependency is missing. Carries an actionable install hint."""
 
-def generate_clip(prompt: str, seconds: int, seed: int, out_path: str) -> GenResult:
-    """Generate ONE clip with Stable Audio Open. STUB -- implement offline.
 
-    TODO(seed): wire the real Stable Audio Open call here. Two supported paths:
+# --- Seed derivation --------------------------------------------------------
 
-    1) diffusers StableAudioPipeline (simplest):
+def derive_seed(category_id: str, index: int, base: int = BASE_SEED) -> int:
+    """Deterministic per-clip seed.
 
-        import torch
-        from diffusers import StableAudioPipeline
-        import soundfile as sf
-
-        pipe = StableAudioPipeline.from_pretrained(
-            MODEL_ID, torch_dtype=torch.float16
-        )
-        pipe = pipe.to("cuda" if torch.cuda.is_available() else "cpu")
-        generator = torch.Generator(pipe.device).manual_seed(seed)  # reproducible
-        audio = pipe(
-            prompt=prompt,
-            negative_prompt="speech, voice, music, melody, singing, harsh, alarm",
-            audio_end_in_s=float(seconds),
-            num_inference_steps=200,
-            generator=generator,
-        ).audios[0]
-        sf.write(out_path, audio.T.float().cpu().numpy(), pipe.vae.sampling_rate)
-
-    2) stable-audio-tools (reference implementation from Stability AI):
-
-        from stable_audio_tools import get_pretrained_model
-        from stable_audio_tools.inference.generation import generate_diffusion_cond
-        model, cfg = get_pretrained_model(MODEL_ID)
-        # ... set conditioning {"prompt": prompt, "seconds_total": seconds}
-        # ... torch.manual_seed(seed) for reproducibility, then write out_path
-
-    Stable Audio Open Small runs on CPU / Apple Silicon; the full model prefers a
-    GPU. This function must return a GenResult so the output loop can proceed.
+    Stable across processes and Python versions (zlib.crc32, not hash()), and
+    stable across changes to the category ORDER -- reordering CATEGORIES must
+    not change which seed a clip gets, or previously published clips stop being
+    reproducible.
     """
-    # Lazy imports so the file parses/dry-runs without heavy deps installed.
+    digest = zlib.crc32(f"{category_id}#{index}".encode("utf-8"))
+    return (base + digest) % SEED_MODULUS
+
+
+# --- Engine plumbing --------------------------------------------------------
+
+def launcher_status(launcher: str = LAUNCHER) -> Tuple[bool, str]:
+    """Check the sa3 launcher exists and is executable. (ok, message)."""
+    if not os.path.exists(launcher):
+        return False, (
+            f"Stable Audio launcher not found at {launcher}.\n"
+            "  Install the engine first:\n"
+            "    bash tools/install_stable_audio.sh --cn-mirror\n"
+            "  It writes the launcher to tools/sa3 (gitignored: it hard-codes\n"
+            "  this machine's engine path). If the engine lives elsewhere, set\n"
+            "    export STABLE_AUDIO_LAUNCHER=/path/to/sa3"
+        )
+    if not os.path.isfile(launcher):
+        return False, f"Stable Audio launcher path is not a file: {launcher}"
+    mode = os.stat(launcher).st_mode
+    if not mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
+        return False, (
+            f"Stable Audio launcher is not executable: {launcher}\n"
+            f"  Fix with: chmod +x {launcher}"
+        )
+    return True, f"launcher ok: {launcher}"
+
+
+def build_command(prompt: str, seconds: int, seed: int, out_path: str,
+                  params: GenParams) -> List[str]:
+    """Assemble the sa3 argv.
+
+    Every flag here is verified against tools/install_stable_audio.sh (the smoke
+    test at 'sa3 --prompt ... --dit ... --decoder ... --seconds ... --steps ...
+    --seed ... --out ...') and the parameter table in
+    docs/STABLE_AUDIO_SETUP.md. Do not add flags that are not in one of those
+    two places.
+    """
+    return [
+        params.launcher,
+        "--prompt", prompt,
+        "--negative-prompt", params.negative_prompt,
+        "--dit", params.dit,
+        "--decoder", params.decoder,
+        "--seconds", str(int(seconds)),
+        "--steps", str(int(params.steps)),
+        "--cfg", str(params.cfg),
+        "--seed", str(int(seed)),
+        "--out", out_path,
+    ]
+
+
+def generate_clip(prompt: str, seconds: int, seed: int, out_path: str,
+                  params: Optional[GenParams] = None) -> GenResult:
+    """Generate ONE clip by shelling out to the sa3 launcher.
+
+    The engine is a separate uv-managed venv with an MLX backend; there is no
+    in-process Python API to import, and deliberately so -- the runtime path of
+    this project must not be able to pull a 2 GB model into the web server's
+    address space.
+    """
+    params = params or GenParams()
+
+    ok, message = launcher_status(params.launcher)
+    if not ok:
+        return GenResult(path=out_path, sample_rate=0, seconds=seconds, seed=seed,
+                         ok=False, error=message)
+
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    command = build_command(prompt, seconds, seed, out_path, params)
+
+    import time
+    started = time.time()
     try:
-        import torch  # noqa: F401
-        import soundfile  # noqa: F401
-        # from diffusers import StableAudioPipeline  # noqa: F401
-    except Exception as exc:  # ImportError or backend init failure
-        return GenResult(
-            path=out_path, sample_rate=0, seconds=seconds, seed=seed,
-            ok=False,
-            error=(
-                "Stable Audio Open dependencies are not installed "
-                f"({exc}). Install torch + diffusers/stable-audio-tools + "
-                "soundfile on an OFFLINE machine, then remove this guard."
-            ),
+        completed = subprocess.run(
+            command,
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=GEN_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return GenResult(path=out_path, sample_rate=0, seconds=seconds, seed=seed,
+                         ok=False, command=command,
+                         error=f"engine timed out after {GEN_TIMEOUT_S}s")
+    except OSError as exc:
+        return GenResult(path=out_path, sample_rate=0, seconds=seconds, seed=seed,
+                         ok=False, command=command,
+                         error=f"could not execute launcher: {exc}")
+    elapsed = time.time() - started
+
+    if completed.returncode != 0:
+        tail = (completed.stderr or completed.stdout or "").strip().splitlines()
+        return GenResult(path=out_path, sample_rate=0, seconds=seconds, seed=seed,
+                         ok=False, command=command, duration_s=elapsed,
+                         error=("engine exited %d: %s"
+                                % (completed.returncode, " | ".join(tail[-4:]) or "no output")))
+
+    if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+        return GenResult(path=out_path, sample_rate=0, seconds=seconds, seed=seed,
+                         ok=False, command=command, duration_s=elapsed,
+                         error="engine reported success but produced no (or an empty) file")
+
+    sample_rate = 0
+    warnings: List[str] = []
+    try:
+        _, sample_rate = read_audio(out_path)
+    except DependencyError as exc:
+        warnings.append(f"could not read back sample rate: {exc}")
+    except Exception as exc:  # corrupt file is caught by the guardrails anyway
+        warnings.append(f"could not read back sample rate: {exc}")
+
+    return GenResult(path=out_path, sample_rate=sample_rate, seconds=seconds,
+                     seed=seed, ok=True, command=command, duration_s=elapsed,
+                     warnings=warnings)
+
+
+# --- Audio I/O --------------------------------------------------------------
+
+def _require_numpy():
+    try:
+        import numpy as np  # noqa: F401
+    except ImportError as exc:
+        raise DependencyError(
+            "numpy is required for the guardrail checks but is not installed.\n"
+            "  python3 -m pip install numpy\n"
+            f"  (import error: {exc})"
+        ) from exc
+    return np
+
+
+def read_audio(path: str):
+    """Read an audio file to (float64 array [frames, channels], sample_rate).
+
+    Prefers soundfile (handles every format the engine could emit). Falls back
+    to the stdlib ``wave`` module, which covers the only format sa3 actually
+    writes (PCM WAV) -- so the guardrails still run on a machine with nothing
+    but numpy installed.
+    """
+    np = _require_numpy()
+
+    try:
+        import soundfile as sf
+    except ImportError:
+        sf = None
+
+    if sf is not None:
+        data, rate = sf.read(path, always_2d=True, dtype="float64")
+        return np.asarray(data, dtype=np.float64), int(rate)
+
+    if not path.lower().endswith(".wav"):
+        raise DependencyError(
+            f"reading {os.path.splitext(path)[1] or 'this format'} needs soundfile.\n"
+            "  python3 -m pip install soundfile\n"
+            "  (the stdlib fallback only understands PCM .wav)"
         )
 
-    # --- Real generation goes here (see TODO above). ---------------------
-    raise NotImplementedError(
-        "generate_clip is a stub. Implement the Stable Audio Open call before "
-        "running the seeding loop for real."
-    )
+    with wave.open(path, "rb") as handle:
+        channels = handle.getnchannels()
+        width = handle.getsampwidth()
+        rate = handle.getframerate()
+        frames = handle.readframes(handle.getnframes())
+
+    if width == 1:  # 8-bit PCM is unsigned
+        raw = np.frombuffer(frames, dtype=np.uint8).astype(np.float64)
+        samples = (raw - 128.0) / 128.0
+    elif width == 2:
+        raw = np.frombuffer(frames, dtype="<i2").astype(np.float64)
+        samples = raw / 32768.0
+    elif width == 3:  # 24-bit packed
+        raw = np.frombuffer(frames, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
+        packed = raw[:, 0] | (raw[:, 1] << 8) | (raw[:, 2] << 16)
+        packed = np.where(packed & 0x800000, packed - 0x1000000, packed)
+        samples = packed.astype(np.float64) / 8388608.0
+    elif width == 4:
+        raw = np.frombuffer(frames, dtype="<i4").astype(np.float64)
+        samples = raw / 2147483648.0
+    else:
+        raise DependencyError(
+            f"unsupported WAV sample width ({width * 8}-bit); install soundfile:\n"
+            "  python3 -m pip install soundfile"
+        )
+
+    if channels > 1:
+        samples = samples.reshape(-1, channels)
+    else:
+        samples = samples.reshape(-1, 1)
+    return samples, int(rate)
 
 
-# --- Guardrails (STUB) -----------------------------------------------------
+# --- ITU-R BS.1770 loudness (pyloudnorm when available) ---------------------
 
-def guardrail_check(path: str) -> List[str]:
-    """Automated safety screen for a generated clip. STUB -- implement offline.
+def _biquad_kweighting(rate: float):
+    """K-weighting biquad coefficients for an arbitrary sample rate.
 
-    Returns a list of problem strings (empty == passed the automated screen).
+    Same analog-prototype design pyloudnorm uses (BS.1770-4 specifies the
+    coefficients only at 48 kHz; both stages are re-derived here via the
+    bilinear transform so 44.1 kHz output is measured correctly rather than
+    approximately).
+    Returns [(b, a), (b, a)] -- high-shelf then high-pass.
+    """
+    # Stage 1: high-frequency shelving.
+    gain_db = 3.999843853973347
+    f0 = 1681.974450955533
+    q = 0.7071752369554196
+    k = math.tan(math.pi * f0 / rate)
+    vh = 10.0 ** (gain_db / 20.0)
+    vb = vh ** 0.4996667741545416
+    denom = 1.0 + k / q + k * k
+    shelf_b = [
+        (vh + vb * k / q + k * k) / denom,
+        2.0 * (k * k - vh) / denom,
+        (vh - vb * k / q + k * k) / denom,
+    ]
+    shelf_a = [1.0, 2.0 * (k * k - 1.0) / denom, (1.0 - k / q + k * k) / denom]
 
-    TODO(guardrails), all of these should be enforced before a clip is used:
-      * Loudness ceiling: measure integrated loudness (e.g. pyloudnorm LUFS) and
-        true-peak; reject or normalize anything above the target ceiling so no
-        clip is startling.
-      * No sudden onsets/transients: reject clips with sharp transients (e.g.
-        onset-strength spikes) -- calming ambiences must not contain bangs,
-        claps, thunder cracks, or alarm-like stabs.
-      * Reject detected speech: run a VAD / speech classifier and reject any clip
-        containing intelligible speech or lyrics.
-      * Optional: verify seamless loopability (start/end continuity).
+    # Stage 2: high-pass ("RLB").
+    f0 = 38.13547087602444
+    q = 0.5003270373238773
+    k = math.tan(math.pi * f0 / rate)
+    denom = 1.0 + k / q + k * k
+    hp_b = [1.0, -2.0, 1.0]
+    hp_a = [1.0, 2.0 * (k * k - 1.0) / denom, (1.0 - k / q + k * k) / denom]
 
-    IMPORTANT: passing this automated screen is necessary but NOT sufficient.
-    Every clip MUST be human-reviewed (a person actually listening) before it is
-    used with vulnerable participants.
+    return [(shelf_b, shelf_a), (hp_b, hp_a)]
+
+
+def _apply_biquad(signal, b, a):
+    """Apply one biquad along axis 0.
+
+    Uses scipy.signal.lfilter when present. The numpy-only fallback multiplies
+    by the filter's frequency response over a zero-padded FFT, which equals the
+    IIR's steady-state response; the padding (1 s, far longer than either
+    stage's ~4 ms time constant) makes circular wrap-around negligible.
+    """
+    np = _require_numpy()
+    try:
+        from scipy.signal import lfilter
+        return lfilter(np.asarray(b), np.asarray(a), signal, axis=0)
+    except ImportError:
+        pass
+
+    n = signal.shape[0]
+    pad = min(max(n, 1), 1 << 20)
+    size = int(2 ** math.ceil(math.log2(n + pad)))
+    spectrum = np.fft.rfft(signal, n=size, axis=0)
+    omega = np.exp(-2j * math.pi * np.fft.rfftfreq(size))
+    numerator = b[0] + b[1] * omega + b[2] * omega ** 2
+    denominator = a[0] + a[1] * omega + a[2] * omega ** 2
+    response = (numerator / denominator).reshape((-1,) + (1,) * (signal.ndim - 1))
+    return np.fft.irfft(spectrum * response, n=size, axis=0)[:n]
+
+
+def integrated_loudness(samples, rate: float) -> Tuple[float, str]:
+    """Integrated loudness in LUFS. Returns (value, meter_name)."""
+    np = _require_numpy()
+
+    try:
+        import pyloudnorm as pyln
+        meter = pyln.Meter(rate)
+        value = float(meter.integrated_loudness(samples))
+        return value, "pyloudnorm"
+    except ImportError:
+        pass
+    except Exception as exc:  # e.g. clip shorter than the 400 ms block
+        return float("nan"), f"pyloudnorm-failed:{exc}"
+
+    # Self-contained BS.1770-4 gated measurement.
+    filtered = samples
+    for b, a in _biquad_kweighting(rate):
+        filtered = _apply_biquad(filtered, b, a)
+
+    block = int(round(0.400 * rate))
+    hop = int(round(0.100 * rate))
+    if filtered.shape[0] < block:
+        return float("nan"), "builtin-bs1770(too-short)"
+
+    starts = range(0, filtered.shape[0] - block + 1, hop)
+    # Channel weights: BS.1770 gives L/R/C weight 1.0; the engine emits stereo.
+    powers = np.array([
+        float(np.sum(np.mean(filtered[s:s + block] ** 2, axis=0)))
+        for s in starts
+    ])
+    with np.errstate(divide="ignore"):
+        block_lufs = -0.691 + 10.0 * np.log10(np.maximum(powers, 1e-30))
+
+    absolute = block_lufs > -70.0
+    if not np.any(absolute):
+        return float("-inf"), "builtin-bs1770"
+    gated_power = float(np.mean(powers[absolute]))
+    relative_gate = -0.691 + 10.0 * math.log10(max(gated_power, 1e-30)) - 10.0
+    keep = absolute & (block_lufs > relative_gate)
+    if not np.any(keep):
+        return float("-inf"), "builtin-bs1770"
+    final_power = float(np.mean(powers[keep]))
+    return -0.691 + 10.0 * math.log10(max(final_power, 1e-30)), "builtin-bs1770"
+
+
+def true_peak_dbtp(samples, rate: float) -> float:
+    """True-peak estimate in dBTP via 4x FFT upsampling (BS.1770 Annex 2)."""
+    np = _require_numpy()
+    mono_max = 0.0
+    for channel in range(samples.shape[1]):
+        column = samples[:, channel]
+        if column.size == 0:
+            continue
+        # 4x oversample by zero-padding the spectrum. Exact band-limited
+        # interpolation, which is what "true peak" is defined against.
+        spectrum = np.fft.rfft(column)
+        upsampled = np.fft.irfft(spectrum, n=column.size * 4) * 4.0
+        mono_max = max(mono_max, float(np.max(np.abs(upsampled))))
+    if mono_max <= 0:
+        return float("-inf")
+    return 20.0 * math.log10(mono_max)
+
+
+# --- Transient / envelope / speech screens ---------------------------------
+
+def _to_mono(samples):
+    np = _require_numpy()
+    return np.mean(samples, axis=1) if samples.ndim > 1 else samples
+
+
+def _stft_magnitude(mono, rate: float, n_fft: int = 2048, hop: int = 512):
+    np = _require_numpy()
+    if mono.size < n_fft:
+        return np.zeros((n_fft // 2 + 1, 0)), hop
+    window = np.hanning(n_fft)
+    frames = 1 + (mono.size - n_fft) // hop
+    indices = np.arange(n_fft)[None, :] + hop * np.arange(frames)[:, None]
+    blocks = mono[indices] * window[None, :]
+    return np.abs(np.fft.rfft(blocks, axis=1)).T, hop
+
+
+def onset_metrics(samples, rate: float) -> Dict[str, Any]:
+    """Transient screen. Prefers librosa.onset; falls back to spectral flux."""
+    np = _require_numpy()
+    mono = _to_mono(samples)
+    duration = mono.size / float(rate) if rate else 0.0
+    method = "builtin-spectral-flux"
+
+    strength = None
+    try:
+        import librosa
+        strength = librosa.onset.onset_strength(y=mono.astype("float32"), sr=int(rate))
+        method = "librosa.onset.onset_strength"
+    except ImportError:
+        strength = None
+    except Exception as exc:
+        method = f"builtin-spectral-flux(librosa-failed:{exc})"
+        strength = None
+
+    if strength is None:
+        magnitude, _ = _stft_magnitude(mono, rate)
+        if magnitude.shape[1] < 2:
+            return {"method": method, "onset_peak_ratio": 0.0,
+                    "transient_events_per_min": 0.0, "frames": 0}
+        # Half-wave-rectified spectral flux, summed over bins.
+        flux = np.maximum(np.diff(magnitude, axis=1), 0.0).sum(axis=0)
+        strength = flux
+
+    strength = np.asarray(strength, dtype=np.float64)
+    strength = strength[np.isfinite(strength)]
+    if strength.size == 0:
+        return {"method": method, "onset_peak_ratio": 0.0,
+                "transient_events_per_min": 0.0, "frames": 0}
+
+    median = float(np.median(strength))
+    peak = float(np.max(strength))
+    ratio = peak / median if median > 1e-12 else (0.0 if peak <= 1e-12 else float("inf"))
+
+    # Robust event count: a frame must clear both bars (see TRANSIENT_MAD_K).
+    mad = float(np.median(np.abs(strength - median)))
+    scale = mad if mad > 1e-12 else (float(np.std(strength)) or 1e-12)
+    spread_bar = median + TRANSIENT_MAD_K * scale
+    ratio_bar = TRANSIENT_MEDIAN_MULT * median
+    events = int(np.sum((strength > spread_bar) & (strength > ratio_bar)))
+    per_min = (events / duration * 60.0) if duration > 0 else 0.0
+
+    return {
+        "method": method,
+        "onset_peak_ratio": round(ratio, 3) if math.isfinite(ratio) else None,
+        "transient_events": events,
+        "transient_events_per_min": round(per_min, 2),
+        "frames": int(strength.size),
+    }
+
+
+def envelope_metrics(samples, rate: float) -> Dict[str, Any]:
+    """Largest rise in short-term RMS between adjacent 400 ms / 100 ms windows."""
+    np = _require_numpy()
+    mono = _to_mono(samples)
+    block = int(round(0.400 * rate))
+    hop = int(round(0.100 * rate))
+    if mono.size < block + hop:
+        return {"max_rise_db": 0.0, "windows": 0}
+
+    starts = np.arange(0, mono.size - block + 1, hop)
+    rms = np.sqrt(np.array([float(np.mean(mono[s:s + block] ** 2)) for s in starts]))
+    db = 20.0 * np.log10(np.maximum(rms, 1e-12))
+    # Only RISES matter: a fade-out cannot startle anyone.
+    rises = np.diff(db)
+    max_rise = float(np.max(rises)) if rises.size else 0.0
+
+    loop_delta = abs(float(db[0] - db[-1])) if db.size >= 2 else 0.0
+    return {
+        "max_rise_db": round(max_rise, 2),
+        "loop_edge_delta_db": round(loop_delta, 2),
+        "windows": int(db.size),
+    }
+
+
+def detect_speech_likelihood(samples, rate: float) -> Dict[str, Any]:
+    """Coarse speech screen.
+
+    LIMITATION, stated plainly: this is NOT a VAD. No VAD (webrtcvad, silero,
+    pyannote) is a dependency of this project, and adding a neural VAD to a
+    seeding script would pull a model download into an offline step. What this
+    does instead is test the two properties that separate speech from a nature
+    bed in the spectral domain:
+
+      1. band_ratio  -- fraction of energy inside 300-3400 Hz (the telephone
+         band). Speech concentrates there; rain, surf, wind and crickets spread
+         much wider, and low beds concentrate far below it.
+      2. syllabic_index -- depth of 2-8 Hz amplitude modulation of that band.
+         Speech has a ~4 Hz syllabic rhythm; steady ambience does not.
+
+    Both must exceed their threshold to flag. Consequences of the limitation:
+    a whispered or heavily reverberated voice can slip through, and a rhythmic
+    bird call can in principle false-positive. Neither replaces the human
+    listening step -- this only catches the obvious failure early.
+    """
+    np = _require_numpy()
+    mono = _to_mono(samples)
+    duration = mono.size / float(rate) if rate else 0.0
+    if duration < SPEECH_MIN_DURATION_S:
+        return {"method": "spectral-heuristic", "band_ratio": None,
+                "syllabic_index": None, "speech_like": False,
+                "note": "clip too short to screen"}
+
+    magnitude, hop = _stft_magnitude(mono, rate)
+    if magnitude.shape[1] < 8:
+        return {"method": "spectral-heuristic", "band_ratio": None,
+                "syllabic_index": None, "speech_like": False,
+                "note": "too few frames to screen"}
+
+    freqs = np.fft.rfftfreq(2048, d=1.0 / rate)
+    band = (freqs >= 300.0) & (freqs <= 3400.0)
+    power = magnitude ** 2
+    total_energy = float(np.sum(power))
+    band_energy = float(np.sum(power[band]))
+    band_ratio = band_energy / total_energy if total_energy > 1e-20 else 0.0
+
+    # Syllabic modulation of the speech band's envelope.
+    envelope = np.sqrt(np.sum(power[band], axis=0))
+    envelope = envelope - float(np.mean(envelope))
+    frame_rate = rate / hop
+    if envelope.size >= 8 and float(np.std(envelope)) > 1e-12:
+        spectrum = np.abs(np.fft.rfft(envelope * np.hanning(envelope.size)))
+        mod_freqs = np.fft.rfftfreq(envelope.size, d=1.0 / frame_rate)
+        syllabic_band = (mod_freqs >= 2.0) & (mod_freqs <= 8.0)
+        total_mod = float(np.sum(spectrum)) or 1e-12
+        syllabic_index = float(np.sum(spectrum[syllabic_band])) / total_mod
+    else:
+        syllabic_index = 0.0
+
+    speech_like = (band_ratio > SPEECH_BAND_RATIO_MAX
+                   and syllabic_index > SPEECH_SYLLABIC_INDEX_MAX)
+    return {
+        "method": "spectral-heuristic (not a VAD -- see docstring)",
+        "band_ratio": round(band_ratio, 3),
+        "syllabic_index": round(syllabic_index, 3),
+        "speech_like": bool(speech_like),
+    }
+
+
+# --- Guardrails -------------------------------------------------------------
+
+def guardrail_check(path: str) -> Tuple[List[str], Dict[str, Any]]:
+    """Automated safety screen for one clip.
+
+    Returns (problems, metrics). An empty problems list means the clip passed
+    the AUTOMATED screen only. Three lines of defence:
+
+      1. Loudness -- integrated LUFS inside a window, true peak under a ceiling,
+         no hard clipping. Guards against a startling or an unusably quiet bed.
+      2. Transients -- onset-strength peak ratio and transient event rate, plus
+         an envelope-rise ceiling. Guards against bangs, cracks and stabs.
+      3. Speech -- coarse spectral screen (see detect_speech_likelihood).
+         Intelligible speech pulls attention and is a known distractor.
+
+    IMPORTANT: passing this is necessary but NOT sufficient. Every clip MUST be
+    human-reviewed (a person actually listening) before it is used with
+    vulnerable participants. That is why output lands in pending_review/.
     """
     problems: List[str] = []
-    # TODO: measure loudness / true-peak and append a problem if over ceiling.
-    # TODO: detect sudden onsets/transients and append a problem if present.
-    # TODO: run speech/VAD detection and append a problem if speech is found.
+    metrics: Dict[str, Any] = {"file": os.path.basename(path)}
+
     if not os.path.exists(path):
-        problems.append(f"missing_file:{path}")
-    return problems
+        return [f"missing_file:{path}"], metrics
+    if os.path.getsize(path) == 0:
+        return [f"empty_file:{path}"], metrics
+
+    np = _require_numpy()  # raises DependencyError with an install hint
+    samples, rate = read_audio(path)     # ditto
+    if samples.size == 0:
+        return ["empty_audio"], metrics
+
+    metrics["sample_rate"] = int(rate)
+    metrics["channels"] = int(samples.shape[1])
+    metrics["duration_s"] = round(samples.shape[0] / float(rate), 3) if rate else 0.0
+
+    # --- 1. Loudness -------------------------------------------------------
+    lufs, meter = integrated_loudness(samples, rate)
+    peak_dbtp = true_peak_dbtp(samples, rate)
+    sample_peak = float(np.max(np.abs(samples)))
+    # -inf is a real measurement (every 400 ms block fell under the BS.1770
+    # absolute gate, i.e. the clip is effectively silent), not a failure to
+    # measure; NaN is the failure case. JSON has no -inf, so it is reported as
+    # null plus an explicit note.
+    gated_silent = (lufs == float("-inf"))
+    metrics["loudness"] = {
+        "integrated_lufs": round(lufs, 2) if math.isfinite(lufs) else None,
+        "meter": meter,
+        "true_peak_dbtp": None if not math.isfinite(peak_dbtp) else round(peak_dbtp, 2),
+        "sample_peak": round(sample_peak, 4),
+        "window_lufs": [LUFS_MIN, LUFS_MAX],
+        "true_peak_ceiling_dbtp": TRUE_PEAK_MAX_DBTP,
+    }
+    if gated_silent:
+        metrics["loudness"]["note"] = "below the -70 LUFS absolute gate (effectively silent)"
+        problems.append(f"too_quiet:below_absolute_gate<{LUFS_MIN}")
+    elif not math.isfinite(lufs):
+        problems.append(f"loudness_unmeasurable:{meter}")
+    else:
+        if lufs > LUFS_MAX:
+            problems.append(f"too_loud:{lufs:.2f}LUFS>{LUFS_MAX}")
+        if lufs < LUFS_MIN:
+            problems.append(f"too_quiet:{lufs:.2f}LUFS<{LUFS_MIN}")
+    if math.isfinite(peak_dbtp) and peak_dbtp > TRUE_PEAK_MAX_DBTP:
+        problems.append(f"true_peak_over:{peak_dbtp:.2f}dBTP>{TRUE_PEAK_MAX_DBTP}")
+    if sample_peak >= CLIP_SAMPLE_THRESHOLD:
+        problems.append(f"clipping:sample_peak={sample_peak:.4f}")
+
+    # --- 2. Transients / envelope -----------------------------------------
+    onsets = onset_metrics(samples, rate)
+    envelope = envelope_metrics(samples, rate)
+    metrics["transients"] = dict(onsets)
+    metrics["transients"]["onset_peak_ratio_max"] = ONSET_PEAK_RATIO_MAX
+    metrics["transients"]["events_per_min_max"] = TRANSIENT_EVENTS_PER_MIN_MAX
+    metrics["envelope"] = dict(envelope)
+    metrics["envelope"]["max_rise_db_ceiling"] = ENVELOPE_JUMP_MAX_DB
+
+    ratio = onsets.get("onset_peak_ratio")
+    if ratio is None:
+        problems.append("onset_peak_ratio_unmeasurable")
+    elif ratio > ONSET_PEAK_RATIO_MAX:
+        problems.append(f"sudden_onset:peak_ratio={ratio}>{ONSET_PEAK_RATIO_MAX}")
+    if onsets.get("transient_events_per_min", 0.0) > TRANSIENT_EVENTS_PER_MIN_MAX:
+        problems.append(
+            f"too_many_transients:{onsets['transient_events_per_min']}/min"
+            f">{TRANSIENT_EVENTS_PER_MIN_MAX}")
+    if envelope.get("max_rise_db", 0.0) > ENVELOPE_JUMP_MAX_DB:
+        problems.append(
+            f"envelope_jump:{envelope['max_rise_db']}dB>{ENVELOPE_JUMP_MAX_DB}")
+
+    # --- 3. Speech ---------------------------------------------------------
+    speech = detect_speech_likelihood(samples, rate)
+    metrics["speech"] = speech
+    if speech.get("speech_like"):
+        problems.append(
+            f"speech_like:band_ratio={speech['band_ratio']},"
+            f"syllabic_index={speech['syllabic_index']}")
+
+    # --- Warnings (never a rejection on their own) -------------------------
+    warnings: List[str] = []
+    if envelope.get("loop_edge_delta_db", 0.0) > LOOP_RMS_DELTA_WARN_DB:
+        warnings.append(
+            f"loop_seam_level_mismatch:{envelope['loop_edge_delta_db']}dB "
+            f"(> {LOOP_RMS_DELTA_WARN_DB} dB; audible seam when looped)")
+    metrics["warnings"] = warnings
+
+    return problems, metrics
 
 
 # --- Output loop -----------------------------------------------------------
 
-def write_sidecar(clip_path: str, category: Category, seed: int, seconds: int) -> str:
-    """Write a reproducibility sidecar (.json) next to the audio clip."""
+def category_dir(category_id: str) -> str:
+    return os.path.join(PENDING_REVIEW_DIR, category_id)
+
+
+def rejected_dir(category_id: str) -> str:
+    return os.path.join(category_dir(category_id), "rejected")
+
+
+def write_sidecar(clip_path: str, category: Category, seed: int, seconds: int,
+                  params: GenParams, result: Optional[GenResult] = None,
+                  guardrail: Optional[Dict[str, Any]] = None,
+                  problems: Optional[List[str]] = None) -> str:
+    """Write a reproducibility + provenance sidecar (.json) next to the clip."""
     sidecar = os.path.splitext(clip_path)[0] + ".json"
     payload = {
         "category_id": category.id,
         "prompt": category.gen_prompt,
-        "model_id": MODEL_ID,
-        "model_version": MODEL_VERSION,
+        "negative_prompt": params.negative_prompt,
+        # Reproduction: everything below is sufficient to regenerate the clip.
+        "engine": {
+            "model_id": MODEL_ID,
+            "model_version": MODEL_VERSION,
+            "backend": MODEL_BACKEND,
+            "dit": params.dit,
+            "decoder": params.decoder,
+            "steps": params.steps,
+            "cfg": params.cfg,
+            "launcher": params.launcher,
+            "command": result.command if result else [],
+        },
         "seed": seed,
+        "seed_derivation": f"(BASE_SEED={BASE_SEED} + crc32('{category.id}#N')) % {SEED_MODULUS}",
         "seconds": seconds,
+        "sample_rate": result.sample_rate if result else None,
+        "generation_wall_s": round(result.duration_s, 2) if (result and result.duration_s) else None,
         "file": os.path.basename(clip_path),
+        # Review state. `human_reviewed` is flipped by a PERSON, never by code.
+        "guardrail_passed": bool(problems is not None and not problems),
+        "guardrail_problems": problems or [],
+        "guardrail_metrics": guardrail or {},
         "human_reviewed": False,
+        "review_note": (
+            "Automated screen only. A person must listen to this clip end to end "
+            "before it is used with any participant. Move it up into "
+            "public/audios/ and paste the printed snippet into "
+            "knowledge/evidence-base.v1.json only after that."
+        ),
     }
+    os.makedirs(os.path.dirname(sidecar) or ".", exist_ok=True)
     with open(sidecar, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2)
+        json.dump(payload, handle, indent=2, ensure_ascii=False)
     return sidecar
 
 
-def seed_category(category: Category, dry_run: bool) -> List[str]:
+def seed_category(category: Category, dry_run: bool, params: GenParams) -> List[str]:
     """Generate + guardrail + write all clips for one category.
 
-    Returns the list of basenames successfully produced (for the JSON snippet).
+    Returns the basenames that PASSED the automated screen (for the paste
+    snippet). Rejected clips are moved into ``rejected/`` and are not returned.
     """
     produced: List[str] = []
+    out_dir = category_dir(category.id)
+
     for n in range(1, category.clips + 1):
-        seed = BASE_SEED + n
-        basename = f"{category.id}_{n}.wav"
-        clip_path = os.path.join(OUTPUT_DIR, basename)
+        seed = derive_seed(category.id, n)
+        basename = f"gen_{category.id}_{n}.wav"
+        clip_path = os.path.join(out_dir, basename)
 
         if dry_run:
-            print(f"  [dry-run] would generate {basename} "
-                  f"(seed={seed}, {category.seconds}s): {category.gen_prompt}")
+            print(f"  [dry-run] {basename}  seed={seed}  {category.seconds}s  "
+                  f"dit={params.dit} decoder={params.decoder} "
+                  f"steps={params.steps} cfg={params.cfg}")
+            print(f"            -> {clip_path}")
+            command = build_command(category.gen_prompt, category.seconds, seed,
+                                    clip_path, params)
+            print(f"            $ {shlex.join(command)}")
             continue
 
-        result = generate_clip(category.gen_prompt, category.seconds, seed, clip_path)
+        os.makedirs(out_dir, exist_ok=True)
+        result = generate_clip(category.gen_prompt, category.seconds, seed,
+                               clip_path, params)
         if not result.ok:
             print(f"  [skip] {basename}: {result.error}", file=sys.stderr)
             continue
+        for warning in result.warnings:
+            print(f"  [warn] {basename}: {warning}", file=sys.stderr)
 
-        problems = guardrail_check(clip_path)
+        try:
+            problems, metrics = guardrail_check(clip_path)
+        except DependencyError as exc:
+            print(f"  [halt] guardrails cannot run:\n{exc}", file=sys.stderr)
+            print("  Generated clips are left in place but NONE are cleared for "
+                  "review until the guardrails can run.", file=sys.stderr)
+            raise
+
         if problems:
-            print(f"  [reject] {basename} failed guardrails: {problems}", file=sys.stderr)
-            # Leave the raw file for manual inspection but do not advertise it.
+            os.makedirs(rejected_dir(category.id), exist_ok=True)
+            rejected_path = os.path.join(rejected_dir(category.id), basename)
+            shutil.move(clip_path, rejected_path)
+            write_sidecar(rejected_path, category, seed, category.seconds,
+                          params, result, metrics, problems)
+            print(f"  [reject] {basename} -> rejected/  {problems}", file=sys.stderr)
             continue
 
-        write_sidecar(clip_path, category, seed, category.seconds)
+        write_sidecar(clip_path, category, seed, category.seconds, params,
+                      result, metrics, problems)
+        for warning in metrics.get("warnings", []):
+            print(f"  [warn] {basename}: {warning}")
+        loudness = metrics.get("loudness", {})
+        print(f"  [ok] {basename} seed={seed} "
+              f"{loudness.get('integrated_lufs')} LUFS / "
+              f"{loudness.get('true_peak_dbtp')} dBTP "
+              f"-- PENDING HUMAN REVIEW")
         produced.append(basename)
-        print(f"  [ok] {basename} (seed={seed}) -- REMEMBER: human review required")
+
     return produced
 
 
@@ -272,33 +1000,123 @@ def print_paste_snippet(category: Category, produced: List[str]) -> None:
     """Print JSON to paste into sound_library + the category's local_tracks."""
     if not produced:
         return
-    # TODO: fill environment/elements from the category's tags in the evidence
-    # base when pasting; this snippet seeds the keys with the category id.
-    library_entries = {
-        name: {"environment": category.id, "elements": []} for name in produced
-    }
+    tags = CATEGORY_TAGS.get(category.id, {"environment": category.id, "elements": []})
+    library_entries = {name: dict(tags) for name in produced}
     print(f"\n// evidence-base.v1.json -> soundscape.categories[id={category.id}].local_tracks:")
     print(json.dumps(produced, indent=2))
     print("// evidence-base.v1.json -> soundscape.sound_library (merge these keys):")
-    print(json.dumps(library_entries, indent=2))
+    print(json.dumps(library_entries, indent=2, ensure_ascii=False))
+
+
+# --- CLI --------------------------------------------------------------------
+
+def run_check_only(paths: List[str]) -> int:
+    """Guardrail one or more existing files and print a JSON report on stdout.
+
+    This is the shared-implementation hook the Node server uses for runtime
+    generation (B2): it spawns `python3 scripts/seed_soundscapes.py --check-only
+    <file>` rather than reimplementing the thresholds in JavaScript, so there is
+    exactly ONE definition of what "safe enough to play" means.
+
+    Exit codes (the server branches on these):
+      0  every file passed the automated screen
+      2  at least one file was rejected
+      3  the guardrails could not run (missing dependency / unreadable file)
+    """
+    reports = []
+    try:
+        for path in paths:
+            problems, metrics = guardrail_check(path)
+            reports.append({
+                "file": path,
+                "ok": not problems,
+                "problems": problems,
+                "metrics": metrics,
+            })
+    except DependencyError as exc:
+        print(json.dumps({
+            "ok": False,
+            "error": "dependency_missing",
+            "hint": str(exc),
+        }, ensure_ascii=False))
+        return 3
+    except Exception as exc:
+        print(json.dumps({
+            "ok": False,
+            "error": "guardrail_failed",
+            "hint": f"{type(exc).__name__}: {exc}",
+        }, ensure_ascii=False))
+        return 3
+
+    all_ok = all(report["ok"] for report in reports)
+    print(json.dumps({
+        "ok": all_ok,
+        "results": reports,
+        "thresholds": {
+            "integrated_lufs": [LUFS_MIN, LUFS_MAX],
+            "true_peak_dbtp_max": TRUE_PEAK_MAX_DBTP,
+            "onset_peak_ratio_max": ONSET_PEAK_RATIO_MAX,
+            "transient_events_per_min_max": TRANSIENT_EVENTS_PER_MIN_MAX,
+            "envelope_rise_db_max": ENVELOPE_JUMP_MAX_DB,
+        },
+    }, ensure_ascii=False))
+    return 0 if all_ok else 2
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--dry-run", action="store_true",
-                        help="List what would be generated without loading any model.")
+                        help="Print the exact engine commands without running them.")
     parser.add_argument("--all", action="store_true",
                         help="Seed every category, not just the coverage gaps.")
     parser.add_argument("--only", nargs="*", default=None,
                         help="Seed only these category ids.")
+    parser.add_argument("--clips", type=int, default=CLIPS_PER_CATEGORY,
+                        help=f"Clips per category (default {CLIPS_PER_CATEGORY}).")
+    parser.add_argument("--seconds", type=int, default=TARGET_SECONDS,
+                        help=f"Clip length in seconds, max 120 (default {TARGET_SECONDS}).")
+    parser.add_argument("--steps", type=int, default=DEFAULT_STEPS,
+                        help=f"Sampler steps (default {DEFAULT_STEPS}).")
+    parser.add_argument("--cfg", type=float, default=DEFAULT_CFG,
+                        help=("Guidance scale (default %.1f). MUST be > 1.0 or the "
+                              "negative prompt is never evaluated." % DEFAULT_CFG))
+    parser.add_argument("--dit", default=DEFAULT_DIT,
+                        choices=["sm-music", "sm-sfx", "medium"],
+                        help=f"Weight bundle (default {DEFAULT_DIT}).")
+    parser.add_argument("--decoder", default=None,
+                        help="Decoder (default: same-s for sm-*, same-l for medium).")
+    parser.add_argument("--launcher", default=LAUNCHER,
+                        help=f"Path to the sa3 launcher (default {LAUNCHER}).")
+    parser.add_argument("--check-only", nargs="+", metavar="FILE", default=None,
+                        help="Run ONLY the guardrails on existing files and print "
+                             "a JSON report. Used by the server's runtime path.")
     args = parser.parse_args()
 
-    if not args.dry_run:
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
+    if args.check_only:
+        return run_check_only(args.check_only)
+
+    if args.seconds < 1 or args.seconds > 120:
+        print("--seconds must be between 1 and 120 (engine limit).", file=sys.stderr)
+        return 2
+    if args.cfg <= 1.0:
+        print(f"[warn] --cfg {args.cfg} <= 1.0: the negative prompt "
+              f"({NEGATIVE_PROMPT!r}) will have NO effect at this guidance "
+              f"scale.", file=sys.stderr)
+
+    decoder = args.decoder or ("same-l" if args.dit == "medium" else "same-s")
+    params = GenParams(dit=args.dit, decoder=decoder, steps=args.steps,
+                       cfg=args.cfg, launcher=args.launcher)
 
     targets = CATEGORIES
     if args.only:
         wanted = set(args.only)
+        unknown = wanted - {c.id for c in CATEGORIES}
+        if unknown:
+            print(f"Unknown category id(s): {sorted(unknown)}", file=sys.stderr)
+            return 2
         targets = [c for c in CATEGORIES if c.id in wanted]
     elif not args.all:
         targets = [c for c in CATEGORIES if c.is_gap]
@@ -307,22 +1125,55 @@ def main() -> int:
         print("Nothing to seed (no matching categories).")
         return 0
 
-    print(f"Seeding {len(targets)} categor{'y' if len(targets) == 1 else 'ies'} "
-          f"into {OUTPUT_DIR}")
-    print("Runtime generation is OFF in SoftLanding; this is an OFFLINE step.\n")
-
-    all_snippets = []
     for category in targets:
-        print(f"[{category.id}] {category.clips} clip(s) x {category.seconds}s")
-        produced = seed_category(category, args.dry_run)
-        all_snippets.append((category, produced))
+        category.clips = args.clips
+        category.seconds = args.seconds
+
+    ok, message = launcher_status(args.launcher)
+    if not ok:
+        if args.dry_run:
+            print(f"[dry-run] {message}\n", file=sys.stderr)
+        else:
+            print(message, file=sys.stderr)
+            return 3
+    else:
+        print(message)
 
     if not args.dry_run:
-        print("\n=== Paste-ready snippets for knowledge/evidence-base.v1.json ===")
+        os.makedirs(PENDING_REVIEW_DIR, exist_ok=True)
+
+    print(f"Seeding {len(targets)} categor{'y' if len(targets) == 1 else 'ies'} "
+          f"x {args.clips} clip(s) x {args.seconds}s into {PENDING_REVIEW_DIR}")
+    print(f"Engine: {MODEL_VERSION} ({MODEL_BACKEND}), dit={params.dit}, "
+          f"decoder={params.decoder}, steps={params.steps}, cfg={params.cfg}")
+    print(f"Negative prompt: {NEGATIVE_PROMPT}")
+    print("Runtime generation is OFF by default in SoftLanding; this is the "
+          "OFFLINE seeding step.\n")
+
+    all_snippets = []
+    try:
+        for category in targets:
+            print(f"[{category.id}] {category.clips} clip(s) x {category.seconds}s")
+            produced = seed_category(category, args.dry_run, params)
+            all_snippets.append((category, produced))
+    except DependencyError:
+        return 3
+
+    if not args.dry_run:
+        total = sum(len(p) for _, p in all_snippets)
+        print(f"\n=== {total} clip(s) passed the automated screen ===")
+        print("=== Paste-ready snippets for knowledge/evidence-base.v1.json ===")
         for category, produced in all_snippets:
             print_paste_snippet(category, produced)
-        print("\nReminder: every clip must be human-reviewed before use with "
-              "vulnerable participants.")
+        print("\nBEFORE pasting anything above:")
+        print("  1. Listen to every clip in "
+              f"{PENDING_REVIEW_DIR}/<category>/ end to end.")
+        print("  2. Move the ones you accept up into "
+              f"{LIBRARY_DIR}/ (top level -- /api/sounds lists top level only).")
+        print("  3. Set \"human_reviewed\": true in each clip's sidecar .json.")
+        print("  4. Only then paste the snippet into the evidence base.")
+        print("\nRejected clips (and why) are in "
+              f"{PENDING_REVIEW_DIR}/<category>/rejected/.")
     return 0
 
 

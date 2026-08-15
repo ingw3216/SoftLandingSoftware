@@ -1,0 +1,1605 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  __testables,
+  buildAnalysisPrompt,
+  composeAnalysisResponse,
+} from './analysisEngine.js';
+
+const preferences = {
+  soothingGradient: { start: '#00FFFF', end: '#0066FF' },
+  maxMotorSpeed: 180,
+  minMotorSpeed: 60,
+  allowFlash: false,
+  minBrightness: 40,
+  maxBrightness: 120,
+  minVolume: 64,
+  maxVolume: 102,
+  preferredBreathCycle: 7,
+  userInstructions: '',
+  aiLearnedPreferences: '',
+  enableLight: true,
+  enableWind: true,
+  enableSound: true,
+};
+
+// Samples advance one wall-clock second each so that a phase spanning N seconds
+// yields N/30 - 1 sliding 60 s windows. `drift` injects cross-window variation
+// so the baseline window SD used by the within-subject z contrast is non-zero.
+const makeSamples = (ibiPattern, count = 60, startSecond = 0, isSimulated = false, drift = () => 0) =>
+  Array.from({ length: count }, (_, index) => {
+    const ibiMs = ibiPattern[index % ibiPattern.length] + drift(index);
+    return {
+      timestamp: new Date(Date.UTC(2026, 7, 7, 0, 0, startSecond + index)).toISOString(),
+      ibiMs,
+      heartRateBpm: 60000 / ibiMs,
+      rmssdMs: 999, // The engine must recompute window RMSSD from IBI.
+      isSimulated,
+    };
+  });
+
+const baselineDrift = (index) => Math.round(30 * Math.sin(index / 6));
+
+// Three tagged phases: a 3-min quiet baseline (higher variability / slower HR),
+// a reflection phase during narration (low variability / faster HR -> activation),
+// and a settling phase during the experience (recovering upward variability).
+const physiology = {
+  source: 'AuraFlowDevice',
+  measurementKind: 'PPG_PRV',
+  baselineCapturedAt: '2026-08-07T00:03:20.000Z',
+  currentWindowStartedAt: '2026-08-07T00:03:25.000Z',
+  baselineSamples: makeSamples([950, 850], 200, 0, false, baselineDrift),
+  samples: makeSamples([755, 745], 130, 210),
+  settlingSamples: makeSamples([890, 870], 130, 350),
+};
+
+const rawExtraction = {
+  narrative_state: {
+    explicit_emotions: [{ label: 'anxious', evidence: 'I feel anxious' }],
+    self_reported_activation: 'high',
+    activation_evidence: 'very keyed up',
+    support_need: 'a quieter, nature-like atmosphere',
+    support_evidence: 'I want a quiet forest ambience',
+    uncertainty: 'low',
+  },
+  sensory_intent: {
+    preset: 'warm_dim_cocoon',
+    preset_evidence: 'quiet forest ambience',
+    sound_scene: 'forest_birds',
+    sound_scene_evidence: 'forest ambience',
+    requested_color: '#0000FF',
+    requested_color_evidence: 'blue light',
+    requested_track: 'forest_ambient.mp3',
+    requested_track_evidence: 'forest ambience',
+    avoid: [{ value: 'flashing', evidence: 'Avoid flashing' }],
+  },
+  sound_query: null,
+};
+
+const baseRequest = (inputMode = 'hrv_context', preferenceOverrides = {}) => ({
+  inputMode,
+  physiology: inputMode === 'hrv_context' ? physiology : undefined,
+  context: 'I feel anxious and very keyed up. I want a quiet forest ambience and blue light. Avoid flashing.',
+  preferences: { ...preferences, ...preferenceOverrides },
+  language: 'en',
+  availableSounds: ['forest_ambient.mp3', 'ocean_waves.mp3'],
+});
+
+test('context-only validation discards supplied physiology', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    physiology,
+  });
+  assert.equal(request.physiology, null);
+});
+
+test('PPG-derived PRV mode requires distinct baseline and current windows', () => {
+  assert.throws(
+    () => __testables.validateRequest({ ...baseRequest(), physiology: { samples: physiology.samples } }),
+    /baselineSamples/,
+  );
+  assert.throws(
+    () => __testables.validateRequest({
+      ...baseRequest(),
+      physiology: { ...physiology, baselineSamples: physiology.baselineSamples.slice(0, 16) },
+    }),
+    /at least 30/,
+  );
+  assert.throws(
+    () => __testables.validateRequest({
+      ...baseRequest(),
+      physiology: { ...physiology, currentWindowStartedAt: '2026-08-07T00:00:30.000Z' },
+    }),
+    /comparison window must start after baseline capture/,
+  );
+});
+
+test('model prompt contains narrative evidence but no physiological sample values', () => {
+  const request = __testables.validateRequest(baseRequest());
+  request.physiology.samples[0].ibiMs = 987.123;
+  const prompt = buildAnalysisPrompt(request);
+
+  assert.match(prompt, /I feel anxious/);
+  assert.doesNotMatch(prompt, /987\.123/);
+  assert.match(prompt, /Do NOT calculate or return a stress score/);
+  assert.match(prompt, /Do NOT generate light, fan, audio, or hardware parameters/);
+});
+
+test('ungrounded emotion, activation, color, and track claims are removed', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const ungrounded = structuredClone(rawExtraction);
+  ungrounded.narrative_state.explicit_emotions = [{ label: 'angry', evidence: 'I am furious' }];
+  ungrounded.narrative_state.activation_evidence = 'I am shaking';
+  ungrounded.sensory_intent.requested_color_evidence = 'red light';
+  ungrounded.sensory_intent.requested_track_evidence = 'ocean sounds';
+
+  const normalized = __testables.normalizeModelOutput(ungrounded, request);
+  assert.deepEqual(normalized.narrativeState.explicitEmotions, []);
+  assert.equal(normalized.narrativeState.selfReportedActivation, 'unclear');
+  assert.equal(normalized.sensoryIntent.requested_color, null);
+  assert.equal(normalized.sensoryIntent.requested_track, '');
+  assert.ok(normalized.warnings.includes('ungrounded_emotion_removed'));
+});
+
+test('a grounded wish selects the requested preset and copies its cell', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const normalized = __testables.normalizeModelOutput(rawExtraction, request);
+  assert.equal(normalized.sensoryIntent.presetId, 'warm_dim_cocoon');
+  assert.equal(normalized.sensoryIntent.scene_family, 'refuge');
+  assert.equal(normalized.sensoryIntent.sound_character, 'quiet_nature');
+  assert.equal(normalized.sensoryIntent.derivation.preset.grounded, true);
+  assert.equal(normalized.sensoryIntent.derivation.preset.evidence, 'quiet forest ambience');
+  // The copied cell is the exact evidence-base preset (bounded parameter bands).
+  assert.equal(
+    normalized.sensoryIntent.preset,
+    __testables.evidenceBase.sensory_mapping.presets.warm_dim_cocoon,
+  );
+});
+
+test('grounded preset maps into user hardware bounds', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const { parameters } = __testables.mapSensoryIntent(
+    __testables.normalizeModelOutput(rawExtraction, request).sensoryIntent,
+    request,
+  );
+  assert.ok(parameters.light.brightness >= preferences.minBrightness);
+  assert.ok(parameters.light.brightness <= preferences.maxBrightness);
+  assert.ok(parameters.wind.motor_min >= preferences.minMotorSpeed);
+  assert.ok(parameters.wind.motor_max <= preferences.maxMotorSpeed);
+  assert.ok(parameters.sound.volume >= preferences.minVolume / 255);
+  assert.ok(parameters.sound.volume <= preferences.maxVolume / 255);
+  // playback_speed is copied verbatim from the preset cell.
+  assert.equal(parameters.sound.playback_speed, 0.9);
+});
+
+test('an ungrounded preset span falls back to the default preset with a warning', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const ungrounded = structuredClone(rawExtraction);
+  ungrounded.sensory_intent.preset = 'open_bright_meadow';
+  ungrounded.sensory_intent.preset_evidence = 'a wide sunny savanna';
+  const normalized = __testables.normalizeModelOutput(ungrounded, request);
+  assert.equal(normalized.sensoryIntent.presetId, 'soft_neutral_default');
+  assert.equal(normalized.sensoryIntent.scene_family, 'neutral');
+  assert.equal(normalized.sensoryIntent.derivation.preset.grounded, false);
+  assert.ok(normalized.warnings.includes('ungrounded_preset_defaulted'));
+});
+
+test('an absent or legacy numeric intent maps to the default preset without crashing', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const absent = structuredClone(rawExtraction);
+  delete absent.sensory_intent.preset;
+  delete absent.sensory_intent.preset_evidence;
+  const normalizedAbsent = __testables.normalizeModelOutput(absent, request);
+  assert.equal(normalizedAbsent.sensoryIntent.presetId, 'soft_neutral_default');
+  // An absent preset is still NOT an evidence failure, so the ungrounded warning
+  // must not appear. The distinction is now recorded in the diagnostic field
+  // instead of being silent (see the three preset-resolution tests below).
+  assert.ok(!normalizedAbsent.warnings.includes('ungrounded_preset_defaulted'));
+  assert.equal(normalizedAbsent.sensoryIntent.derivation.preset.resolution, 'preset_absent');
+
+  // Old pre-R1 numeric-shaped extraction: no `preset` key, only stale knobs.
+  const legacy = structuredClone(rawExtraction);
+  delete legacy.sensory_intent.preset;
+  delete legacy.sensory_intent.preset_evidence;
+  legacy.sensory_intent.sensory_load_level = 'low';
+  legacy.sensory_intent.openness_level = 'high';
+  const normalizedLegacy = __testables.normalizeModelOutput(legacy, request);
+  assert.equal(normalizedLegacy.sensoryIntent.presetId, 'soft_neutral_default');
+  assert.equal(normalizedLegacy.sensoryIntent.derivation.preset.resolution, 'preset_absent');
+});
+
+// --- preset-resolution diagnostics (observability only) --------------------
+//
+// The three fallback paths below all resolve to the SAME default preset and the
+// SAME parameters; that identity is asserted explicitly in each case, because
+// the whole point of the diagnostic field is that it must not change behaviour.
+
+// Shared expectation for every default-preset fallback: the resolved preset and
+// the mapped parameters must be indistinguishable from each other.
+const assertDefaultFallbackUnchanged = (normalized, request) => {
+  assert.equal(normalized.sensoryIntent.presetId, 'soft_neutral_default');
+  assert.equal(normalized.sensoryIntent.scene_family, 'neutral');
+  assert.equal(normalized.sensoryIntent.sound_character, 'minimal');
+  assert.equal(normalized.sensoryIntent.derivation.preset.evidence, '');
+  assert.equal(normalized.sensoryIntent.derivation.preset.grounded, false);
+  assert.equal(
+    normalized.sensoryIntent.preset,
+    __testables.evidenceBase.sensory_mapping.presets.soft_neutral_default,
+  );
+  return __testables.mapSensoryIntent(normalized.sensoryIntent, request).parameters;
+};
+
+test('(i) an absent/unknown preset is recorded as preset_absent and keeps the model claim', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+
+  const absent = structuredClone(rawExtraction);
+  delete absent.sensory_intent.preset;
+  delete absent.sensory_intent.preset_evidence;
+  const normalizedAbsent = __testables.normalizeModelOutput(absent, request);
+  assert.equal(normalizedAbsent.sensoryIntent.derivation.preset.resolution, 'preset_absent');
+  assert.deepEqual(
+    normalizedAbsent.sensoryIntent.derivation.preset.model_claim,
+    { preset: null, preset_evidence: '' },
+  );
+  assert.ok(!normalizedAbsent.warnings.includes('ungrounded_preset_defaulted'));
+
+  // A value outside the closed enum takes the same path, but the raw value is
+  // now preserved instead of being erased.
+  const unknown = structuredClone(rawExtraction);
+  unknown.sensory_intent.preset = 'cosy_hyggelig_nook';
+  unknown.sensory_intent.preset_evidence = 'quiet forest ambience';
+  const normalizedUnknown = __testables.normalizeModelOutput(unknown, request);
+  assert.equal(normalizedUnknown.sensoryIntent.derivation.preset.resolution, 'preset_absent');
+  assert.equal(
+    normalizedUnknown.sensoryIntent.derivation.preset.model_claim.preset,
+    'cosy_hyggelig_nook',
+  );
+  assert.equal(
+    normalizedUnknown.sensoryIntent.derivation.preset.model_claim.preset_evidence,
+    'quiet forest ambience',
+  );
+  assert.ok(!normalizedUnknown.warnings.includes('ungrounded_preset_defaulted'));
+
+  const paramsAbsent = assertDefaultFallbackUnchanged(normalizedAbsent, request);
+  const paramsUnknown = assertDefaultFallbackUnchanged(normalizedUnknown, request);
+  assert.deepEqual(paramsUnknown, paramsAbsent);
+
+  const trace = composeAnalysisResponse(absent, request).mapping_trace;
+  assert.equal(trace.preset_resolution.outcome, 'preset_absent');
+  assert.equal(trace.preset_resolution.resolved_preset, 'soft_neutral_default');
+  assert.equal(trace.preset_resolution.evidence_verified, false);
+  // The old wording claimed no span supported a preset; nothing was checked here.
+  assert.doesNotMatch(trace.sensory_intent_rule, /No span supported a preset/);
+  assert.match(trace.sensory_intent_rule, /no recognisable preset value/);
+});
+
+test('(ii) a model-chosen default preset is recorded as model_proposed_default, not as a missing span', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const chosen = structuredClone(rawExtraction);
+  chosen.sensory_intent.preset = 'soft_neutral_default';
+  chosen.sensory_intent.preset_evidence = '';
+  const normalized = __testables.normalizeModelOutput(chosen, request);
+
+  assert.equal(normalized.sensoryIntent.derivation.preset.resolution, 'model_proposed_default');
+  assert.equal(normalized.sensoryIntent.derivation.preset.model_claim.preset, 'soft_neutral_default');
+  // The model never claimed evidence was missing, so no evidence check ran and
+  // no ungrounded warning may be emitted.
+  assert.ok(!normalized.warnings.includes('ungrounded_preset_defaulted'));
+
+  // Byte-identical resolution to path (i): only the diagnostic differs.
+  const absent = structuredClone(rawExtraction);
+  delete absent.sensory_intent.preset;
+  delete absent.sensory_intent.preset_evidence;
+  const paramsChosen = assertDefaultFallbackUnchanged(normalized, request);
+  const paramsAbsent = assertDefaultFallbackUnchanged(
+    __testables.normalizeModelOutput(absent, request),
+    request,
+  );
+  assert.deepEqual(paramsChosen, paramsAbsent);
+
+  const trace = composeAnalysisResponse(chosen, request).mapping_trace;
+  assert.equal(trace.preset_resolution.outcome, 'model_proposed_default');
+  assert.equal(trace.preset_resolution.model_preset, 'soft_neutral_default');
+  // FACTUAL: the old sentence said no span supported any preset, which was a lie
+  // in this case - the model proposed the default itself.
+  assert.doesNotMatch(trace.sensory_intent_rule, /No span supported a preset/);
+  assert.match(trace.sensory_intent_rule, /returned the default preset .* itself/);
+
+  const zhTrace = composeAnalysisResponse(
+    chosen,
+    __testables.validateRequest({ ...baseRequest('context_only'), language: 'zh' }),
+  ).mapping_trace;
+  assert.doesNotMatch(zhTrace.sensory_intent_rule, /未找到支持任一预设的原文片段/);
+  assert.match(zhTrace.sensory_intent_rule, /模型直接返回了默认预设/);
+});
+
+test('(iii) a rejected preset span is recorded as evidence_rejected and still warns', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const rejected = structuredClone(rawExtraction);
+  rejected.sensory_intent.preset = 'open_bright_meadow';
+  rejected.sensory_intent.preset_evidence = 'a wide sunny savanna';
+  const normalized = __testables.normalizeModelOutput(rejected, request);
+
+  assert.equal(normalized.sensoryIntent.derivation.preset.resolution, 'evidence_rejected');
+  // Unchanged behaviour: this is the one path that still emits the warning.
+  assert.ok(normalized.warnings.includes('ungrounded_preset_defaulted'));
+  // The rejected claim is now recoverable instead of being erased.
+  assert.equal(normalized.sensoryIntent.derivation.preset.model_claim.preset, 'open_bright_meadow');
+  assert.equal(
+    normalized.sensoryIntent.derivation.preset.model_claim.preset_evidence,
+    'a wide sunny savanna',
+  );
+
+  const absent = structuredClone(rawExtraction);
+  delete absent.sensory_intent.preset;
+  delete absent.sensory_intent.preset_evidence;
+  const paramsRejected = assertDefaultFallbackUnchanged(normalized, request);
+  const paramsAbsent = assertDefaultFallbackUnchanged(
+    __testables.normalizeModelOutput(absent, request),
+    request,
+  );
+  assert.deepEqual(paramsRejected, paramsAbsent);
+
+  const response = composeAnalysisResponse(rejected, request);
+  assert.equal(response.mapping_trace.preset_resolution.outcome, 'evidence_rejected');
+  assert.ok(response.mapping_trace.applied_constraints.includes('ungrounded_preset_defaulted'));
+  assert.match(response.mapping_trace.sensory_intent_rule, /could not be verified verbatim/);
+});
+
+test('every preset-resolution outcome is inside the documented closed set', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const seen = new Set();
+  for (const mutate of [
+    (raw) => { delete raw.sensory_intent.preset; },
+    (raw) => { raw.sensory_intent.preset = 'soft_neutral_default'; },
+    (raw) => { raw.sensory_intent.preset_evidence = 'a wide sunny savanna'; },
+    () => {},
+  ]) {
+    const raw = structuredClone(rawExtraction);
+    mutate(raw);
+    seen.add(__testables.normalizeModelOutput(raw, request).sensoryIntent.derivation.preset.resolution);
+  }
+  assert.deepEqual([...seen].sort(), [...__testables.PRESET_RESOLUTIONS].sort());
+});
+
+test('mixed_or_ambiguous distinguishes an unstated activation level from a real conflict', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const unstated = structuredClone(rawExtraction);
+  // No verifiable activation statement -> selfReportedActivation collapses to
+  // 'unclear', which is the else-branch this fixture exercises.
+  unstated.narrative_state.self_reported_activation = 'unclear';
+  unstated.narrative_state.activation_evidence = '';
+  const result = composeAnalysisResponse(unstated, request);
+
+  // The status ENUM is deliberately unchanged this round.
+  assert.equal(result.fusion.status, 'mixed_or_ambiguous');
+  assert.equal(result.fusion.resolution_reason, 'activation_unstated');
+  // FACTUAL: nothing conflicted here, so the explanation must not say it did.
+  assert.doesNotMatch(result.explanation.strategy_reasoning, /not forcibly merged/);
+  assert.match(result.explanation.strategy_reasoning, /nothing to compare/);
+
+  const zh = composeAnalysisResponse(
+    unstated,
+    __testables.validateRequest({ ...baseRequest(), language: 'zh' }),
+  );
+  assert.doesNotMatch(zh.explanation.strategy_reasoning, /发生冲突时不会强行合并/);
+  assert.match(zh.explanation.strategy_reasoning, /无从与身体轨迹作比较/);
+});
+
+test('physiology is recomputed from IBI and reported as a within-subject change only', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const result = __testables.analyzePhysiology(request.physiology);
+
+  assert.equal(result.measurementKind, 'PPG_PRV');
+  assert.equal(result.quality, 'good');
+  // Arousal contrast (reflection vs baseline) uses the within-subject z path
+  // because the drifting baseline provides several windows with non-zero SD.
+  assert.equal(result.change.direction, 'activation_like');
+  assert.equal(result.contrasts.arousal.comparison, 'reflection_vs_baseline');
+  assert.equal(result.contrasts.arousal.method, 'within_subject_z');
+  assert.ok(Number.isFinite(result.contrasts.arousal.zHeartRate));
+  assert.ok(result.contrasts.arousal.zHeartRate >= 1);
+  assert.ok(result.contrasts.arousal.zLnRmssd <= -1);
+  assert.notEqual(result.baseline.rmssdMs, 999);
+  assert.ok(result.baseline.windowCount >= 2);
+  // SDNN is computed but only reportable when the phase is long enough.
+  assert.ok(Number.isFinite(result.baseline.sdnnMs));
+  assert.equal(result.baseline.sdnnReportable, true);
+  assert.match(result.interpretationBoundary, /no discrete emotion or diagnosis/i);
+});
+
+test('settling phase yields a within-subject recovery contrast', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const result = __testables.analyzePhysiology(request.physiology);
+
+  assert.ok(result.phases.settling);
+  assert.ok(result.contrasts.recovery);
+  assert.equal(result.contrasts.recovery.comparison, 'settling_vs_reflection');
+  // Settling has higher variability and lower HR than reflection.
+  assert.equal(result.contrasts.recovery.direction, 'recovery_like');
+});
+
+test('correctRR range-filters, flags artifacts, and reports a corrected fraction', () => {
+  const clean = Array.from({ length: 20 }, () => 800);
+  const cleanResult = __testables.correctRR(clean, 0.2);
+  assert.equal(cleanResult.correctedFraction, 0);
+  assert.equal(cleanResult.corrected.length, 20);
+
+  // One implausible short beat (out of range) plus one missed beat (~2x).
+  const dirty = [800, 800, 100, 800, 1600, 800, 800];
+  const dirtyResult = __testables.correctRR(dirty, 0.2);
+  assert.ok(dirtyResult.correctedFraction > 0);
+  // Missed beat is split into two, out-of-range beat dropped.
+  assert.ok(dirtyResult.corrected.every((rr) => rr >= 300 && rr <= 2000));
+});
+
+test('device warm-up intervals remain usable when live RMSSD is not ready', () => {
+  const warmupPhysiology = structuredClone(physiology);
+  warmupPhysiology.baselineSamples.slice(0, 16).forEach((sample) => { sample.rmssdMs = null; });
+  warmupPhysiology.samples.slice(0, 16).forEach((sample) => { sample.rmssdMs = null; });
+
+  const request = __testables.validateRequest({ ...baseRequest(), physiology: warmupPhysiology });
+  const result = __testables.analyzePhysiology(request.physiology);
+
+  assert.equal(request.physiology.baselineSamples[0].rmssdMs, null);
+  assert.equal(result.baseline.sampleCount, 200);
+  assert.ok(Number.isFinite(result.baseline.rmssdMs));
+});
+
+test('the three-phase input shape is accepted and validated per phase', () => {
+  const phaseRequest = {
+    ...baseRequest(),
+    physiology: {
+      source: 'AuraFlowDevice',
+      measurementKind: 'PPG_PRV',
+      phases: {
+        baseline: {
+          startedAt: '2026-08-07T00:00:00.000Z',
+          endedAt: '2026-08-07T00:03:20.000Z',
+          samples: makeSamples([950, 850], 200, 0, false, baselineDrift),
+        },
+        reflection: {
+          startedAt: '2026-08-07T00:03:25.000Z',
+          endedAt: '2026-08-07T00:05:40.000Z',
+          samples: makeSamples([755, 745], 130, 210),
+        },
+        settling: {
+          startedAt: '2026-08-07T00:05:50.000Z',
+          endedAt: '2026-08-07T00:08:00.000Z',
+          samples: makeSamples([890, 870], 130, 350),
+        },
+      },
+    },
+  };
+  const request = __testables.validateRequest(phaseRequest);
+  assert.equal(request.physiology.baselineSamples.length, 200);
+  assert.equal(request.physiology.phases.settling.samples.length, 130);
+  const result = __testables.analyzePhysiology(request.physiology);
+  assert.equal(result.change.direction, 'activation_like');
+  assert.ok(result.contrasts.recovery);
+});
+
+test('same intent maps deterministically inside user hardware bounds', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const first = composeAnalysisResponse(rawExtraction, request);
+  const second = composeAnalysisResponse(rawExtraction, request);
+
+  assert.deepEqual(first.parameters, second.parameters);
+  assert.equal(first.parameters.light.color, '#0000FF');
+  assert.ok(first.parameters.light.brightness >= preferences.minBrightness);
+  assert.ok(first.parameters.light.brightness <= preferences.maxBrightness);
+  assert.ok(first.parameters.wind.motor_min >= preferences.minMotorSpeed);
+  assert.ok(first.parameters.wind.motor_max <= preferences.maxMotorSpeed);
+  assert.ok(first.parameters.sound.volume >= preferences.minVolume / 255);
+  assert.ok(first.parameters.sound.volume <= preferences.maxVolume / 255);
+  assert.equal(first.stress_score, undefined);
+});
+
+// --- R3: the within-subject physiology contrast drives the breathing pacer ---
+
+test('activation-like physiology drives the slowest asymmetric pacer', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const result = composeAnalysisResponse(rawExtraction, request);
+  // baseRequest is an activation-like fixture (RMSSD z <= -1, HR z >= +1).
+  assert.equal(result.parameters.light.breath.cycleSec, 12);
+  assert.ok(result.parameters.light.breath.exhaleSec > result.parameters.light.breath.inhaleSec);
+  assert.deepEqual(result.parameters.light.breath, { inhaleSec: 4, exhaleSec: 8, cycleSec: 12 });
+  // The asymmetric split mirrors onto wind; the legacy scalar carries the cycle.
+  assert.deepEqual(result.parameters.wind.breath, result.parameters.light.breath);
+  assert.equal(result.parameters.light.breath_cycle, 12);
+  assert.equal(result.parameters.wind.motor_breath_cycle, 12);
+  assert.ok(result.mapping_trace.applied_constraints.includes('pacer_from_physiology'));
+});
+
+test('breathOverride makes the manual slider win as a symmetric split', () => {
+  const request = __testables.validateRequest(baseRequest('hrv_context', { breathOverride: true }));
+  const result = composeAnalysisResponse(rawExtraction, request);
+  // preferredBreathCycle is 7 -> symmetric inhale = exhale = 3.5.
+  assert.deepEqual(result.parameters.light.breath, { inhaleSec: 3.5, exhaleSec: 3.5, cycleSec: 7 });
+  assert.equal(result.parameters.light.breath.inhaleSec, result.parameters.light.breath.exhaleSec);
+  assert.equal(result.parameters.light.breath_cycle, 7);
+  assert.ok(result.mapping_trace.applied_constraints.includes('pacer_from_user_override'));
+});
+
+test('a recovering contrast holds the previous breath (neutral with no previous)', () => {
+  // Arousal contrast is neutral (no high-arousal trigger); the recovery contrast
+  // meets RMSSD z >= +1 AND HR z <= -1, so the pacer HOLDS the previous breath.
+  const recovering = {
+    contrasts: {
+      arousal: { zLnRmssd: 0, zHeartRate: 0, direction: 'stable' },
+      recovery: { zLnRmssd: 1.5, zHeartRate: -1.5, direction: 'recovery_like' },
+    },
+  };
+  const previous = { inhaleSec: 4, exhaleSec: 8, cycleSec: 12 };
+  const held = __testables.derivePacerFromPhysiology(recovering, previous);
+  assert.deepEqual(held, { inhaleSec: 4, exhaleSec: 8, cycleSec: 12 });
+  // With no previous breath, "hold" degrades to the neutral default.
+  const noPrevious = __testables.derivePacerFromPhysiology(recovering, null);
+  assert.deepEqual(noPrevious, { inhaleSec: 4, exhaleSec: 6, cycleSec: 10 });
+});
+
+test('context_only yields the neutral pacer with no physiology-term leak', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const result = composeAnalysisResponse(rawExtraction, request);
+  assert.deepEqual(result.parameters.light.breath, { inhaleSec: 4, exhaleSec: 6, cycleSec: 10 });
+  assert.deepEqual(result.parameters.wind.breath, { inhaleSec: 4, exhaleSec: 6, cycleSec: 10 });
+  assert.equal(result.parameters.light.breath_cycle, 10);
+  assert.ok(result.mapping_trace.applied_constraints.includes('pacer_neutral_default'));
+  // The pacer wording in the trace must not trip the physiology firewall guard.
+  assert.equal(__testables.containsPhysiologyReference(result.mapping_trace.light_rule), false);
+  assert.equal(__testables.containsPhysiologyReference(result.mapping_trace.wind_rule), false);
+});
+
+// --- R2 (retrieval layer): soundscape category selection ------------------
+
+// Build an extraction whose only sensory signal is a grounded soundscape wish
+// (no explicit requested_track), so the category-retrieval path is exercised.
+const sceneExtraction = (scene, evidence) => ({
+  narrative_state: {
+    explicit_emotions: [],
+    self_reported_activation: 'unclear',
+    activation_evidence: '',
+    support_need: '',
+    support_evidence: '',
+    uncertainty: 'low',
+  },
+  sensory_intent: {
+    preset: 'soft_neutral_default',
+    preset_evidence: '',
+    sound_scene: scene,
+    sound_scene_evidence: evidence,
+    requested_color: null,
+    requested_color_evidence: '',
+    requested_track: '',
+    requested_track_evidence: '',
+    avoid: [],
+  },
+  sound_query: null,
+});
+
+test('a grounded sound_scene selects that category and its local track', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context: 'I would love calm ocean waves tonight.',
+    availableSounds: ['forest_ambient.mp3', 'ocean_waves.mp3', 'tide.mp3'],
+  });
+  const result = composeAnalysisResponse(sceneExtraction('ocean_waves', 'ocean waves'), request);
+  assert.equal(result.sound_selection.categoryId, 'ocean_waves');
+  assert.equal(result.sound_selection.matchQuality, 'category_local');
+  assert.equal(result.sound_selection.needsGeneration, false);
+  assert.equal(result.sound_selection.track, 'ocean_waves.mp3');
+  assert.equal(result.parameters.sound.track, 'ocean_waves.mp3');
+});
+
+test('an ungrounded or absent sound_scene falls back to the preset-affinity category', () => {
+  // preset warm_dim_cocoon -> preset_default_category "fireplace"; the scene span
+  // is not present in the narrative, so the category comes from the preset.
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context: 'I want a warm dim cocoon to hide in.',
+    availableSounds: ['fireplace.mp3', 'ocean_waves.mp3'],
+  });
+  const ungrounded = sceneExtraction('summer_night', 'crickets at midnight');
+  ungrounded.sensory_intent.preset = 'warm_dim_cocoon';
+  ungrounded.sensory_intent.preset_evidence = 'warm dim cocoon';
+  const result = composeAnalysisResponse(ungrounded, request);
+  assert.equal(result.sound_selection.categoryId, 'fireplace');
+  assert.equal(result.sound_selection.matchQuality, 'preset_fallback_local');
+  assert.equal(result.sound_selection.track, 'fireplace.mp3');
+  assert.equal(result.sound_selection.needsGeneration, false);
+});
+
+test('a category with no local track is flagged needs_generation with a playable fallback', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context: 'I picture an open meadow with a soft breeze.',
+    availableSounds: ['forest_ambient.mp3'],
+  });
+  const result = composeAnalysisResponse(sceneExtraction('meadow', 'open meadow'), request);
+  assert.equal(result.sound_selection.categoryId, 'meadow');
+  assert.equal(result.sound_selection.matchQuality, 'needs_generation');
+  assert.equal(result.sound_selection.needsGeneration, true);
+  assert.ok(result.sound_selection.genPrompt && result.sound_selection.genPrompt.length > 0);
+  // Playback still works now: nearest available track by tag overlap.
+  assert.equal(result.sound_selection.track, 'forest_ambient.mp3');
+  assert.equal(result.parameters.sound.track, 'forest_ambient.mp3');
+  assert.ok(result.mapping_trace.applied_constraints.includes('soundscape_needs_generation'));
+});
+
+test('an explicit unavailable requested_track falls back through R2 category retrieval', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    availableSounds: ['ocean_waves.mp3'],
+  });
+  // rawExtraction: requested_track forest_ambient.mp3 (grounded but unavailable),
+  // sound_scene forest_birds (grounded) -> category has no available local track.
+  const result = composeAnalysisResponse(rawExtraction, request);
+  assert.notEqual(result.sound_selection.matchQuality, 'requested_local');
+  assert.equal(result.parameters.sound.track, 'ocean_waves.mp3');
+  assert.equal(result.sound_query, null);
+  assert.ok(result.mapping_trace.applied_constraints.includes(
+    'requested_sound_unavailable_local_fallback_used',
+  ));
+});
+
+test('explicit sound avoidance still zeroes sound volume', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context: 'Show me calm ocean waves but please no sound at all.',
+    availableSounds: ['ocean_waves.mp3'],
+  });
+  const avoided = sceneExtraction('ocean_waves', 'ocean waves');
+  avoided.sensory_intent.avoid = [{ value: 'sound', evidence: 'no sound at all' }];
+  const result = composeAnalysisResponse(avoided, request);
+  assert.equal(result.parameters.sound.volume, 0);
+  assert.ok(result.mapping_trace.applied_constraints.includes(
+    'sound_disabled_by_explicit_avoidance',
+  ));
+});
+
+test('exclude_from_recovery tracks are never selected by default', () => {
+  // A gap category (meadow) with only an excluded drum track available yields no
+  // playable track rather than the drum loop.
+  const onlyDrum = __testables.selectSoundscape(
+    {
+      soundScene: 'meadow',
+      soundSceneEvidence: 'open meadow',
+      presetAffinityCategory: 'neutral_bed',
+      requestedTrack: '',
+      avoid: [],
+    },
+    ['tribal-drum-beat.mp3'],
+    __testables.evidenceBase.sensory_mapping.soundscape,
+    'open meadow',
+  );
+  assert.equal(onlyDrum.track, null);
+  assert.notEqual(onlyDrum.track, 'tribal-drum-beat.mp3');
+
+  // With a calming track alongside the drum, the calming track is chosen.
+  const withNature = __testables.selectSoundscape(
+    {
+      soundScene: 'ocean_waves',
+      soundSceneEvidence: 'ocean waves',
+      presetAffinityCategory: 'neutral_bed',
+      requestedTrack: '',
+      avoid: [],
+    },
+    ['ocean_waves.mp3', 'tribal-drum-beat.mp3'],
+    __testables.evidenceBase.sensory_mapping.soundscape,
+    'ocean waves',
+  );
+  assert.equal(withNature.track, 'ocean_waves.mp3');
+  assert.equal(withNature.matchQuality, 'category_local');
+});
+
+test('soundscape retrieval is deterministic for the same inputs', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context: 'I picture an open meadow with a soft breeze.',
+    availableSounds: ['forest_ambient.mp3', 'ocean_waves.mp3'],
+  });
+  const first = composeAnalysisResponse(sceneExtraction('meadow', 'open meadow'), request);
+  const second = composeAnalysisResponse(sceneExtraction('meadow', 'open meadow'), request);
+  assert.deepEqual(first.sound_selection, second.sound_selection);
+  assert.deepEqual(first.parameters.sound, second.parameters.sound);
+});
+
+test('narrative and physiology conflict remains visible and requires confirmation', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const lowActivation = structuredClone(rawExtraction);
+  lowActivation.narrative_state.self_reported_activation = 'low';
+  lowActivation.narrative_state.activation_evidence = 'quiet';
+  request.context += ' I feel quiet.';
+
+  const result = composeAnalysisResponse(lowActivation, request);
+  assert.equal(result.fusion.status, 'conflicting_evidence');
+  assert.equal(result.fusion.requiresUserConfirmation, true);
+  assert.match(result.explanation.strategy_reasoning, /not forcibly merged/);
+});
+
+test('direct dimensional self-report has priority over activation extracted from prose', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest(),
+    selfReport: { valence: 3, arousal: 2, capturedAt: '2026-08-07T00:03:00Z' },
+  });
+  const result = composeAnalysisResponse(rawExtraction, request);
+
+  assert.equal(result.fusion.status, 'conflicting_evidence');
+  assert.equal(result.self_report.instrument, 'SAM-DERIVED-VALENCE-AROUSAL-1-7');
+  assert.match(result.explanation.data_analysis, /valence \*\*3\/7\*\* and arousal \*\*2\/7\*\*/);
+  assert.ok(result.mapping_trace.evidence_ids.includes('SELF-REPORT-SAM-1994'));
+});
+
+test('direct dimensional self-report rejects values outside the 1–7 scale', () => {
+  assert.throws(
+    () => __testables.validateRequest({
+      ...baseRequest(),
+      selfReport: { valence: 8, arousal: 4, capturedAt: '2026-08-07T00:03:00Z' },
+    }),
+    /integers from 1 to 7/,
+  );
+});
+
+test('disabled modalities produce zero actuator intensity', () => {
+  const request = __testables.validateRequest(baseRequest('context_only', {
+    enableLight: false,
+    enableWind: false,
+    enableSound: false,
+  }));
+  const result = composeAnalysisResponse(rawExtraction, request);
+
+  assert.equal(result.parameters.light.brightness, 0);
+  assert.equal(result.parameters.wind.motor_min, 0);
+  assert.equal(result.parameters.wind.motor_max, 0);
+  assert.equal(result.parameters.sound.volume, 0);
+  assert.deepEqual(result.mapping_trace.applied_constraints.sort(), [
+    'airflow_disabled',
+    'flash_prohibited',
+    'light_disabled',
+    // R3: context_only has no physiology, so the pacer is the neutral default.
+    'pacer_neutral_default',
+    'sound_disabled',
+  ]);
+});
+
+// --- R4: plain-language settling summary ----------------------------------
+
+test('R4: conflicting-evidence summary carries a conflictNote and an explanation-clean body', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const lowActivation = structuredClone(rawExtraction);
+  lowActivation.narrative_state.self_reported_activation = 'low';
+  lowActivation.narrative_state.activation_evidence = 'quiet';
+  const result = composeAnalysisResponse(lowActivation, request);
+
+  assert.equal(result.fusion.status, 'conflicting_evidence');
+  assert.ok(result.settling_summary);
+  assert.ok(result.settling_summary.conflictNote && result.settling_summary.conflictNote.length > 0);
+  // FIREWALL v2. The old assertion here was
+  //   containsPhysiologyReference(body) === false
+  // and it was calibrated backwards: it passed "your body looks relaxed and
+  // settled" (no physiology term) and failed "your heartbeats came a little
+  // closer together" (a term). In hrv mode the description IS the deliverable,
+  // so what the body must be free of is a claim about the participant's inner
+  // state, not a physiology word.
+  assert.deepEqual(
+    __testables.explanatoryClaimsIn(result.settling_summary.body),
+    [],
+  );
+  // The structural half of the firewall is unchanged: the body is never in the
+  // LLM-eligible sentence list.
+  assert.ok(!result.settling_summary.sentences.includes(result.settling_summary.body));
+});
+
+test('R4: a needs-generation or avoidance tradeoff surfaces a plain sentence', () => {
+  const genRequest = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context: 'I picture an open meadow with a soft breeze.',
+    availableSounds: ['forest_ambient.mp3'],
+  });
+  const genResult = composeAnalysisResponse(sceneExtraction('meadow', 'open meadow'), genRequest);
+  assert.equal(genResult.sound_selection.needsGeneration, true);
+  assert.ok(genResult.settling_summary.tradeoffs.length > 0);
+  assert.ok(genResult.settling_summary.tradeoffs.some((sentence) => /closest natural/u.test(sentence)));
+
+  const avoidRequest = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context: 'Show me calm ocean waves but please no sound at all.',
+    availableSounds: ['ocean_waves.mp3'],
+  });
+  const avoided = sceneExtraction('ocean_waves', 'ocean waves');
+  avoided.sensory_intent.avoid = [{ value: 'sound', evidence: 'no sound at all' }];
+  const avoidResult = composeAnalysisResponse(avoided, avoidRequest);
+  assert.ok(avoidResult.settling_summary.tradeoffs.some((sentence) => /turned the sound off/u.test(sentence)));
+});
+
+test('R4: context_only yields the neutral body line with a present summary', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const result = composeAnalysisResponse(rawExtraction, request);
+  assert.ok(result.settling_summary);
+  assert.equal(result.settling_summary.body, 'No physiological signal was captured this time.');
+  assert.equal(result.settling_summary.conflictNote, undefined);
+});
+
+test('R4: the template summary assembly is deterministic', () => {
+  const request = __testables.validateRequest(baseRequest());
+  const first = composeAnalysisResponse(rawExtraction, request).settling_summary;
+  const second = composeAnalysisResponse(rawExtraction, request).settling_summary;
+  assert.equal(first.body, second.body);
+  assert.equal(first.environment, second.environment);
+  assert.deepEqual(first.tradeoffs, second.tradeoffs);
+});
+
+test('R4: the fluency post-check rejects a rewrite that injects a new number', async () => {
+  const sentences = [
+    'We set the overall mood to a warm & dim cocoon.',
+    'It is paced by a slow 4s-inhale / 8s-exhale breathing guide.',
+  ];
+  // Stubbed model output injects a number (99) not present in the input.
+  const injectNumber = async () =>
+    'We set the mood to a warm & dim cocoon, paced by a slow 4s / 8s guide, for 99 minutes.';
+  const rejected = await __testables.smoothSettlingSummary(sentences, 'en', injectNumber);
+  assert.equal(rejected, null);
+
+  // A faithful reorder that reuses only existing numbers passes the guard.
+  const faithfulText =
+    'Paced by a slow 4s-inhale / 8s-exhale breathing guide, we set the overall mood to a warm & dim cocoon.';
+  const accepted = await __testables.smoothSettlingSummary(sentences, 'en', async () => faithfulText);
+  assert.equal(accepted, faithfulText);
+});
+
+// --- FIX1: READ-ONLY post-session recovery summary -------------------------
+
+test('FIX1: summarizeRecovery on recovering physiology returns a clean bilingual line', () => {
+  // The shared fixture has a settling phase with higher variability / lower HR
+  // than reflection, so the settling-vs-reflection contrast is recovery_like.
+  const en = __testables.summarizeRecovery(physiology, 'en');
+  assert.equal(en.hasRecovery, true);
+  assert.equal(en.direction, 'recovery_like');
+  assert.ok(typeof en.line === 'string' && en.line.length > 0);
+  // FIREWALL v2. This line used to be asserted physiology-term-free AND
+  // digit-free. Both bans were the old, inverted calibration: they are what
+  // forced the sentence down to "those numbers moved toward the calmer side",
+  // which the participant cannot check against anything. summarizeRecovery only
+  // ever runs in hrv mode, so the line now carries the numbers it is describing
+  // and must instead be free of any claim about what the participant felt.
+  assert.deepEqual(__testables.explanatoryClaimsIn(en.line), []);
+  assert.match(en.line, /beats per minute/u);
+
+  const zh = __testables.summarizeRecovery(physiology, 'zh');
+  assert.equal(zh.hasRecovery, true);
+  assert.equal(zh.direction, 'recovery_like');
+  assert.ok(typeof zh.line === 'string' && zh.line.length > 0);
+  assert.notEqual(zh.line, en.line);
+});
+
+test('FIX1: summarizeRecovery with insufficient settling reports no recovery, silently', () => {
+  const noSettling = { ...physiology };
+  delete noSettling.settlingSamples;
+  const result = __testables.summarizeRecovery(noSettling, 'en');
+  assert.equal(result.hasRecovery, false);
+  assert.equal(result.line, null);
+  assert.equal(result.direction, 'insufficient');
+});
+
+test('context-only user-facing explanation values contain no physiology claim', () => {
+  const request = __testables.validateRequest(baseRequest('context_only'));
+  const result = composeAnalysisResponse(rawExtraction, request);
+  const visibleValues = [
+    ...Object.values(result.explanation),
+    // `preset_resolution` is excluded on purpose, and explicitly rather than by
+    // accident: it is a diagnostic record of the model's RAW claim, it is not
+    // rendered by any view, and stringifying an object here would have made the
+    // guard pass trivially ("[object Object]") without covering it.
+    ...Object.entries(result.mapping_trace)
+      .filter(([key]) => key !== 'evidence_ids' && key !== 'preset_resolution')
+      .flatMap(([, value]) => Array.isArray(value) ? value : [value]),
+  ].join(' ');
+
+  assert.equal(__testables.containsPhysiologyReference(visibleValues), false);
+  assert.equal(result.fusion.status, 'narrative_only');
+  assert.ok(result.mapping_trace.evidence_ids.includes('LLM-EXPLANATION-2023'));
+});
+
+// --- summary v2: structured provenance -------------------------------------
+
+test('summary-v2: classifyPacerDecision agrees with the breath derivePacer returns', () => {
+  const previous = { inhaleSec: 4, exhaleSec: 8, cycleSec: 12 };
+  const neutral = { inhaleSec: 4, exhaleSec: 6, cycleSec: 10 };
+  const slowest = { inhaleSec: 4, exhaleSec: 8, cycleSec: 12 };
+  const cases = [
+    [null, 'not_derived', neutral],
+    [{ contrasts: { arousal: { zLnRmssd: -2, zHeartRate: 0, direction: 'x' }, recovery: null } }, 'slowest', slowest],
+    [{ contrasts: { arousal: { zLnRmssd: 0, zHeartRate: 0, direction: 'stable' }, recovery: { zLnRmssd: 1.5, zHeartRate: -1.5 } } }, 'hold', previous],
+    [{ contrasts: { arousal: { zLnRmssd: 0, zHeartRate: 0, direction: 'stable' }, recovery: null } }, 'neutral', neutral],
+    [{ contrasts: { arousal: { zLnRmssd: null, zHeartRate: null, direction: 'recovery_like' } } }, 'hold', previous],
+    [{ contrasts: { arousal: { zLnRmssd: null, zHeartRate: null, direction: 'activation_like' } } }, 'slowest', slowest],
+  ];
+  for (const [physiology, expectedDecision, expectedBreath] of cases) {
+    assert.equal(__testables.classifyPacerDecision(physiology), expectedDecision);
+    assert.deepEqual(__testables.derivePacerFromPhysiology(physiology, previous), expectedBreath);
+  }
+});
+
+test('summary-v2: physiology_influence names WHICH "nothing happened" case ran', () => {
+  // (a) no physiology at all.
+  const contextOnly = composeAnalysisResponse(
+    rawExtraction,
+    __testables.validateRequest(baseRequest('context_only')),
+  ).physiology_influence;
+  assert.equal(contextOnly.applied, false);
+  assert.equal(contextOnly.reason, 'no_physiology_captured');
+  assert.equal(contextOnly.target, null);
+
+  // (b) the participant cut the path themselves — distinct from (c).
+  const overridden = composeAnalysisResponse(
+    rawExtraction,
+    __testables.validateRequest(baseRequest('hrv_context', { breathOverride: true })),
+  ).physiology_influence;
+  assert.equal(overridden.applied, false);
+  assert.equal(overridden.reason, 'user_override_bypassed_physiology');
+  assert.equal(overridden.override_active, true);
+
+  // (c) the path was live and the contrast DID cross, so one parameter moved.
+  const applied = composeAnalysisResponse(
+    rawExtraction,
+    __testables.validateRequest(baseRequest()),
+  ).physiology_influence;
+  assert.equal(applied.applied, true);
+  assert.equal(applied.target, 'breath_pacer');
+  assert.equal(applied.reason, 'meaningful_change_slowed_pace');
+  assert.ok(__testables.PHYSIOLOGY_INFLUENCE_REASONS.includes(applied.reason));
+});
+
+test('summary-v2: a neutral contrast reports that physiology moved nothing', () => {
+  // A baseline and a reflection phase drawn from the SAME pattern keep every z
+  // inside the threshold, which is the case the redesign exists to state plainly.
+  const flat = {
+    source: 'AuraFlowDevice',
+    measurementKind: 'PPG_PRV',
+    baselineCapturedAt: '2026-08-07T00:03:20.000Z',
+    currentWindowStartedAt: '2026-08-07T00:03:25.000Z',
+    baselineSamples: makeSamples([850, 860], 200, 0, false, baselineDrift),
+    samples: makeSamples([850, 860], 130, 210, false, baselineDrift),
+  };
+  const request = __testables.validateRequest({ ...baseRequest(), physiology: flat });
+  const result = composeAnalysisResponse(rawExtraction, request);
+
+  assert.equal(result.physiology_influence.applied, false);
+  assert.equal(result.physiology_influence.reason, 'z_below_threshold');
+  // The device is byte-for-byte what it would have been with no physiology.
+  assert.deepEqual(result.parameters.light.breath, result.physiology_influence.default_breath);
+  assert.equal(result.causal_chain.chains.physiology.active, false);
+});
+
+test('summary-v2: the physiology chain reaches the breath pace and nothing else', () => {
+  const result = composeAnalysisResponse(rawExtraction, __testables.validateRequest(baseRequest()));
+  const chain = result.causal_chain;
+
+  // Every addressable output has exactly one link.
+  assert.deepEqual(
+    chain.links.map((link) => link.output).sort(),
+    [...__testables.CAUSAL_OUTPUTS].sort(),
+  );
+  // Only the breath pace sits on the physiology chain...
+  const physiologyLinks = chain.links.filter((link) => link.chain === 'physiology');
+  assert.deepEqual(physiologyLinks.map((link) => link.output), ['breath_pacer']);
+  // ...and no other link may ever claim physiology as its driver.
+  for (const link of chain.links.filter((entry) => entry.output !== 'breath_pacer')) {
+    assert.notEqual(link.driver_type, 'physiology');
+    assert.ok(__testables.DRIVER_TYPES.includes(link.driver_type));
+  }
+  assert.deepEqual(
+    chain.chains.physiology.never_reaches.sort(),
+    __testables.CAUSAL_OUTPUTS.filter((output) => output !== 'breath_pacer').sort(),
+  );
+});
+
+test('summary-v2: evidence ids resolve to real catalog entries', () => {
+  const result = composeAnalysisResponse(rawExtraction, __testables.validateRequest(baseRequest()));
+  assert.ok(result.evidence_references.length > 0);
+  for (const reference of result.evidence_references) {
+    assert.ok(reference.citation && reference.citation.length > 0);
+    assert.ok(typeof reference.supports === 'string');
+  }
+  // Every id in the trace that EXISTS in the catalog must be resolved.
+  const resolved = new Set(result.evidence_references.map((reference) => reference.id));
+  const catalog = new Set(__testables.evidenceBase.evidence_catalog.map((entry) => entry.id));
+  for (const id of result.mapping_trace.evidence_ids) {
+    if (catalog.has(id)) assert.ok(resolved.has(id), `unresolved evidence id: ${id}`);
+  }
+  // The pacer citation appears only when the pacer actually moved, and it is
+  // added to the references WITHOUT touching the trace's own id list.
+  assert.equal(result.physiology_influence.applied, true);
+  assert.ok(resolved.has('BREATH-SPB-2024'));
+  assert.equal(result.mapping_trace.evidence_ids.includes('BREATH-SPB-2024'), false);
+});
+
+test('summary-v2: physiology_rule states its scope instead of contradicting light_rule', () => {
+  const result = composeAnalysisResponse(rawExtraction, __testables.validateRequest(baseRequest()));
+  const rule = result.mapping_trace.physiology_rule;
+  // The old text claimed physiology "is not used for any hardware parameter" in
+  // the same trace whose light_rule says the pace responds to the contrast.
+  assert.equal(/not used for any hardware parameter/u.test(rule), false);
+  assert.ok(/only hardware parameter they can reach is the breath pace/u.test(rule));
+  assert.ok(/never read physiology under any condition/u.test(rule));
+});
+
+test('summary-v2: the body sentence no longer claims relaxation', () => {
+  // A recovery-shaped arousal contrast used to render "your body looked fairly
+  // relaxed and settled", which the two-window comparison cannot support.
+  const recovering = {
+    source: 'AuraFlowDevice',
+    measurementKind: 'PPG_PRV',
+    baselineCapturedAt: '2026-08-07T00:03:20.000Z',
+    currentWindowStartedAt: '2026-08-07T00:03:25.000Z',
+    baselineSamples: makeSamples([755, 745], 200, 0, false, baselineDrift),
+    samples: makeSamples([950, 940], 130, 210),
+  };
+  const result = composeAnalysisResponse(
+    rawExtraction,
+    __testables.validateRequest({ ...baseRequest(), physiology: recovering }),
+  );
+  const body = result.settling_summary.body;
+  assert.equal(/relaxed|eased|settled/u.test(body), false);
+  // FIREWALL v2: no inner-state claim survives, and the body stays out of the
+  // LLM-eligible list. The physiology-term ban is gone on purpose (see the
+  // hrv-mode test below); the structural ban is not.
+  assert.deepEqual(__testables.explanatoryClaimsIn(body), []);
+  assert.ok(!result.settling_summary.sentences.includes(body));
+});
+
+// --- v6: the filled hole in the fusion rule table --------------------------
+//
+// A physiology fixture whose reflection phase is statistically indistinguishable
+// from its baseline: same IBI pattern, same drift, so the within-subject z for
+// both lnRMSSD and HR lands inside the meaningful-change threshold and the
+// arousal contrast comes out `stable`.
+const flatPhysiology = {
+  source: 'AuraFlowDevice',
+  measurementKind: 'PPG_PRV',
+  baselineCapturedAt: '2026-08-07T00:03:20.000Z',
+  currentWindowStartedAt: '2026-08-07T00:03:25.000Z',
+  baselineSamples: makeSamples([950, 850], 200, 0, false, baselineDrift),
+  samples: makeSamples([950, 850], 130, 210, false, baselineDrift),
+};
+
+test('v6: stated moderate/high activation + a flat recording gets its own status', () => {
+  const request = __testables.validateRequest({ ...baseRequest(), physiology: flatPhysiology });
+  // The shared fixture states 'high' activation with a grounded span.
+  const result = composeAnalysisResponse(rawExtraction, request);
+
+  assert.equal(result.physiology_state.change.direction, 'stable');
+  // v5 dropped this pair into the fallback; v6 names it.
+  assert.equal(result.fusion.status, 'stated_activation_without_bodily_change');
+  assert.equal(result.fusion.resolution_reason, 'stated_activation_bodily_change_absent');
+  assert.notEqual(result.fusion.status, 'mixed_or_ambiguous');
+  assert.notEqual(result.fusion.resolution_reason, 'unmatched_combination');
+
+  // The prose must describe the configuration, not adjudicate between sources.
+  const reasoning = result.explanation.strategy_reasoning;
+  assert.match(reasoning, /did not leave its baseline band/);
+  assert.match(reasoning, /neither an opposing-direction conflict nor a convergence/);
+  assert.equal(/wrong|incorrect|inaccurate|exaggerat/u.test(reasoning), false);
+});
+
+test('v6: a structured self-report of arousal >= 6 also reaches the new status', () => {
+  // This is the real 2026-08-13 session shape: SAM arousal 6 -> 'high', with the
+  // narrative itself stating nothing. structuredActivation must still win.
+  const unstated = structuredClone(rawExtraction);
+  unstated.narrative_state.self_reported_activation = 'unclear';
+  unstated.narrative_state.activation_evidence = '';
+  const request = __testables.validateRequest({
+    ...baseRequest(),
+    physiology: flatPhysiology,
+    selfReport: { valence: 6, arousal: 6, capturedAt: '2026-08-13T19:20:28.063Z' },
+  });
+  const result = composeAnalysisResponse(unstated, request);
+  assert.equal(result.fusion.status, 'stated_activation_without_bodily_change');
+});
+
+test('v6: certainty and requiresUserConfirmation are unchanged by the new status', () => {
+  const request = __testables.validateRequest({ ...baseRequest(), physiology: flatPhysiology });
+  const result = composeAnalysisResponse(rawExtraction, request);
+  // Same derivation as every other branch: physiology quality + narrative
+  // uncertainty. The new rule must not have introduced its own certainty logic.
+  assert.equal(result.fusion.requiresUserConfirmation, true);
+  assert.equal(
+    result.fusion.certainty,
+    result.physiology_state.quality === 'good' && result.narrative_state.uncertainty === 'low'
+      ? 'tentative'
+      : 'limited',
+  );
+});
+
+test('v6: the low-activation mirror keeps its status but splits its reason', () => {
+  const low = structuredClone(rawExtraction);
+  low.narrative_state.self_reported_activation = 'low';
+
+  // low + stable -> absence of detected movement.
+  const flat = composeAnalysisResponse(
+    low,
+    __testables.validateRequest({ ...baseRequest(), physiology: flatPhysiology }),
+  );
+  assert.equal(flat.fusion.status, 'converging_low_activation_evidence');
+  assert.equal(flat.fusion.resolution_reason, 'converging_low_activation_no_bodily_change');
+
+  // low + recovery_like -> movement toward the calmer side. Same status,
+  // different reason, so the two stable-row cells are separable in the logs.
+  // Reflection has both higher beat-to-beat variability and a slower rate than
+  // baseline, so lnRMSSD and HR agree on 'recovery' and the direction is not
+  // 'mixed'.
+  const recovering = {
+    source: 'AuraFlowDevice',
+    measurementKind: 'PPG_PRV',
+    baselineCapturedAt: '2026-08-07T00:03:20.000Z',
+    currentWindowStartedAt: '2026-08-07T00:03:25.000Z',
+    baselineSamples: makeSamples([755, 745], 200, 0, false, baselineDrift),
+    samples: makeSamples([890, 870], 130, 210),
+  };
+  const moved = composeAnalysisResponse(
+    low,
+    __testables.validateRequest({ ...baseRequest(), physiology: recovering }),
+  );
+  assert.equal(moved.physiology_state.change.direction, 'recovery_like');
+  assert.equal(moved.fusion.status, 'converging_low_activation_evidence');
+  assert.equal(moved.fusion.resolution_reason, 'converging_low_activation_toward_calm');
+});
+
+test('v6: every (activation x direction) pair resolves to a named rule', () => {
+  // `unmatched_combination` is kept as a defensive fallback but must no longer be
+  // reachable from any value the pipeline can actually produce.
+  const directions = ['activation_like', 'recovery_like', 'stable', 'mixed', 'insufficient'];
+  const levels = ['low', 'moderate', 'high', 'unclear'];
+  for (const activation of levels) {
+    for (const direction of directions) {
+      const fusion = __testables.fuseEvidence(
+        { selfReportedActivation: activation, uncertainty: 'low' },
+        { quality: 'good', change: { direction } },
+        'hrv_context',
+        null,
+      );
+      assert.notEqual(
+        fusion.resolution_reason,
+        'unmatched_combination',
+        `${activation} x ${direction} still falls through the rule table`,
+      );
+      assert.ok(fusion.status, `${activation} x ${direction} produced no status`);
+    }
+  }
+});
+
+test('v6: the policy version moved, because the rule table semantics did', () => {
+  const result = composeAnalysisResponse(rawExtraction, __testables.validateRequest(baseRequest()));
+  assert.equal(result.policy_version, 'softlanding-evidence-first-v6');
+  assert.notEqual(result.policy_version, 'softlanding-evidence-first-v5');
+});
+
+// --- RECOVERY-PERSIST: the recovery contrast is now auditable ---------------
+
+test('RECOVERY-PERSIST: summarizeRecovery carries the numbers behind the line', () => {
+  const result = __testables.summarizeRecovery(physiology, 'en');
+  assert.ok(result.measure, 'measure must be present so the contrast can be persisted');
+
+  // Everything needed to answer "what was the recovery contrast" offline.
+  assert.equal(result.measure.policy_version, 'softlanding-evidence-first-v6');
+  assert.equal(result.measure.contrast.comparison, 'settling_vs_reflection');
+  assert.equal(result.measure.contrast.direction, result.direction);
+  assert.equal(typeof result.measure.contrast.method, 'string');
+  assert.ok('zLnRmssd' in result.measure.contrast);
+  assert.ok('zHeartRate' in result.measure.contrast);
+  assert.equal(typeof result.measure.contrast.meaningfulChangeThreshold, 'number');
+
+  // The settling phase summary — the thing inputs.physiology can never carry,
+  // because that snapshot is taken before the experience starts.
+  assert.equal(result.measure.phases.settling.label, 'settling');
+  assert.ok(result.measure.phases.settling.sampleCount > 0);
+  assert.equal(result.measure.phases.reflection.label, 'reflection');
+
+  // ADDITIVE ONLY: the display contract the frontend already depends on is intact.
+  assert.equal(result.hasRecovery, true);
+  assert.equal(result.direction, 'recovery_like');
+  assert.equal(typeof result.line, 'string');
+});
+
+test('RECOVERY-PERSIST: measure survives an insufficient settling phase', () => {
+  // A silent UI still has to leave an auditable row: "it ran, and here is why
+  // nothing was shown" must be distinguishable from "it never ran".
+  const noSettling = { ...physiology };
+  delete noSettling.settlingSamples;
+  const result = __testables.summarizeRecovery(noSettling, 'en');
+
+  assert.equal(result.hasRecovery, false);
+  assert.equal(result.line, null);
+  assert.ok(result.measure, 'measure must exist even when no line is shown');
+  assert.equal(result.measure.contrast, null);
+  assert.equal(result.measure.phases.settling, null);
+  assert.ok(result.measure.phases.reflection.sampleCount > 0);
+  assert.equal(typeof result.measure.quality, 'string');
+});
+
+test('RECOVERY-PERSIST: the recovery path still reaches no actuator', () => {
+  // summarizeRecovery must remain read-only: physiology in, description out.
+  const result = __testables.summarizeRecovery(physiology, 'zh');
+  const serialized = JSON.stringify(result);
+  for (const forbidden of ['parameters', 'light', 'motor', 'brightness', 'track', 'volume']) {
+    assert.equal(
+      serialized.includes(`"${forbidden}"`),
+      false,
+      `recovery response must not carry an actuator field (${forbidden})`,
+    );
+  }
+  // And the user-facing line stays free of any claim about the participant's
+  // inner state. It is no longer required to be digit-free: describing the
+  // recording with its own numbers is the point of the FIREWALL v2 rewrite.
+  assert.deepEqual(__testables.explanatoryClaimsIn(result.line), []);
+});
+
+// --- SAM scale unification: the 1-7 range is the ONLY one the system accepts --
+//
+// Six historical records carry `SAM-VALENCE-AROUSAL-1-9` (see
+// docs/sam-scale-1-9-to-1-7.md). Those cannot be reproduced any more, and these
+// tests are what stops the 1-9 range from creeping back in unnoticed: the range
+// gate, the instrument string that identifies which scale a record was captured
+// on, and the cut points the derived activation label depends on.
+
+test('SAM scale: the retired 1-9 range is rejected at both ends of both dimensions', () => {
+  // 8 and 9 were valid arousal/valence values on the retired slider. If any of
+  // these four stops throwing, the two scales have become indistinguishable in
+  // the logs and the confound documented in docs/sam-scale-1-9-to-1-7.md becomes
+  // unrecoverable rather than merely declared.
+  for (const selfReport of [
+    { valence: 8, arousal: 4 },
+    { valence: 9, arousal: 4 },
+    { valence: 4, arousal: 8 },
+    { valence: 4, arousal: 9 },
+  ]) {
+    assert.throws(
+      () => __testables.validateRequest({
+        ...baseRequest(),
+        selfReport: { ...selfReport, capturedAt: '2026-08-07T00:03:00Z' },
+      }),
+      /integers from 1 to 7/,
+      `valence ${selfReport.valence} / arousal ${selfReport.arousal} must be rejected`,
+    );
+  }
+});
+
+test('SAM scale: every stamped record names the derived 7-point instrument, never the 9-point original', () => {
+  const request = __testables.validateRequest({
+    ...baseRequest(),
+    selfReport: { valence: 1, arousal: 7, capturedAt: '2026-08-07T00:03:00Z' },
+  });
+  // The extremes of the current scale must both survive validation intact.
+  assert.equal(request.selfReport.valence, 1);
+  assert.equal(request.selfReport.arousal, 7);
+  assert.equal(request.selfReport.instrument, 'SAM-DERIVED-VALENCE-AROUSAL-1-7');
+  // The instrument must say DERIVED and must not claim to be SAM itself: SAM
+  // (Bradley & Lang 1994) is a validated 9-point PICTORIAL scale, and the
+  // evidence catalog entry is cited for its two dimensions only.
+  assert.match(request.selfReport.instrument, /^SAM-DERIVED-/);
+  assert.notEqual(request.selfReport.instrument, 'SAM-VALENCE-AROUSAL-1-9');
+  assert.ok(request.selfReport.instrument.endsWith('-1-7'));
+  assert.equal(request.selfReport.evidenceId, 'SELF-REPORT-SAM-1994');
+});
+
+test('SAM scale: the activation cut points are pinned to the 1-7 range', () => {
+  // Documents, and freezes, the partition `<= 2 low / >= 6 high` on the CURRENT
+  // scale: 1-2 low, 3-5 moderate, 6-7 high. Whether those are the right cut
+  // points for a 7-point scale is an open research-design question (see section
+  // 6 of docs/sam-scale-1-9-to-1-7.md) and is deliberately NOT decided here —
+  // this test only makes any future change to them deliberate and visible.
+  const expected = {
+    1: 'low', 2: 'low', 3: 'moderate', 4: 'moderate', 5: 'moderate', 6: 'high', 7: 'high',
+  };
+  for (const [arousal, level] of Object.entries(expected)) {
+    const fusion = __testables.fuseEvidence(
+      { selfReportedActivation: 'unclear', uncertainty: 'high' },
+      null,
+      'context_only',
+      { valence: 4, arousal: Number(arousal), instrument: 'SAM-DERIVED-VALENCE-AROUSAL-1-7' },
+    );
+    // context_only never reads the level, so assert on the derivation directly
+    // via the hrv path, where the level selects the row of the rule table.
+    const physiological = __testables.fuseEvidence(
+      { selfReportedActivation: 'unclear', uncertainty: 'high' },
+      { quality: 'good', change: { direction: 'stable' } },
+      'hrv_context',
+      { valence: 4, arousal: Number(arousal), instrument: 'SAM-DERIVED-VALENCE-AROUSAL-1-7' },
+    );
+    const observed = physiological.status === 'converging_low_activation_evidence'
+      ? 'low'
+      : physiological.status === 'stated_activation_without_bodily_change'
+        ? 'moderate_or_high'
+        : physiological.status;
+    assert.equal(
+      observed,
+      level === 'low' ? 'low' : 'moderate_or_high',
+      `arousal ${arousal}/7 must derive activation '${level}'`,
+    );
+    assert.equal(fusion.status, 'narrative_and_self_report');
+  }
+});
+
+// --- post-experience report: the contract App.tsx grafts onto section 1 -------
+
+test('post-experience report: measure carries every field the report renders', () => {
+  // The report does not recompute anything: section 1 lifts the settling phase
+  // summary and the settling-vs-reflection contrast straight out of `measure`
+  // and drops them into the PhysiologyState from generation time (whose
+  // phases.settling is structurally null, because that snapshot predates the
+  // experience). If a field the view reads stops being emitted here, the report
+  // silently renders '--' instead of a number.
+  const result = __testables.summarizeRecovery(physiology, 'en');
+  const settling = result.measure.phases.settling;
+  for (const field of [
+    'label', 'sampleCount', 'durationSeconds', 'windowCount',
+    'meanHeartRateBpm', 'rmssdMs', 'sdnnMs', 'sdnnReportable', 'correctedFraction',
+  ]) {
+    assert.ok(field in settling, `settling phase summary must carry ${field}`);
+  }
+  for (const field of ['zLnRmssd', 'zHeartRate', 'method', 'direction', 'comparison']) {
+    assert.ok(field in result.measure.contrast, `recovery contrast must carry ${field}`);
+  }
+});
+
+test('post-experience report: nothing in the recovery payload is a time series', () => {
+  // The report deliberately draws no trend chart. This is the reason: the
+  // per-window arrays are stripped before the payload leaves the engine, so any
+  // line over time would be drawn from points that do not exist. If a `windows`
+  // array ever reappears here, the "no chart" decision has to be revisited on
+  // purpose rather than by someone noticing there is finally data for one.
+  const result = __testables.summarizeRecovery(physiology, 'en');
+  const serialized = JSON.stringify(result);
+  assert.equal(serialized.includes('"windows"'), false);
+  assert.equal(serialized.includes('"samples"'), false);
+  assert.equal(Array.isArray(result.measure.phases.settling.windows), false);
+});
+
+// --- FIREWALL v2: description vs explanation ---------------------------------
+//
+// The guard these tests replace asked "does a physiology term appear?". It was
+// calibrated backwards: it let through "你的身体看起来比较舒展、放松" (an
+// unfalsifiable claim about the participant, containing no physiology term) and
+// blocked "叙述时心跳间隔平均短了一点" (a checkable description of what the
+// device recorded, containing one). The line these tests defend instead is
+// description vs explanation.
+
+test('FIREWALL v2: the retired inner-state wording is now blocked, in both languages', () => {
+  // These two strings are the copy this round removes. If either is ever
+  // restored — anywhere in generated user-facing text — this test fails.
+  const retiredZh = '你的身体看起来比较舒展、放松。';
+  const retiredEn = 'Your body looks relaxed and settled.';
+  assert.deepEqual(__testables.explanatoryClaimsIn(retiredZh).sort(), ['放松', '舒展']);
+  assert.deepEqual(__testables.explanatoryClaimsIn(retiredEn).sort(), ['relaxed', 'settled']);
+
+  // Negating the state does not launder it: putting 「放松」 in front of the
+  // participant as the frame for their own data is the thing being refused,
+  // and v2's "并不代表你放松了" therefore does not survive either.
+  assert.deepEqual(__testables.explanatoryClaimsIn('这个差别并不代表你放松了。'), ['放松']);
+
+  // 恢复 / recovered are claims only when predicated of the participant. The
+  // contrast label and the evidence base's pathway wording must stay legal, or
+  // the guard would fire on half the codebase.
+  assert.deepEqual(__testables.explanatoryClaimsIn('自然水声助副交感恢复（Buxton 2021）'), []);
+  assert.deepEqual(
+    __testables.explanatoryClaimsIn('The recovery contrast is recovery_like and the recovery direction held.'),
+    [],
+  );
+  assert.deepEqual(__testables.explanatoryClaimsIn('在体验之后你已经恢复了。'), ['你已经恢复了']);
+});
+
+test('FIREWALL v2: hrv mode describes the recording, with its own numbers', () => {
+  for (const language of ['en', 'zh']) {
+    const request = __testables.validateRequest({ ...baseRequest(), language });
+    const result = composeAnalysisResponse(rawExtraction, request);
+    const body = result.settling_summary.body;
+
+    // 1. The description is physiological AND numeric — the exact combination
+    //    the old firewall forbade.
+    assert.equal(__testables.containsPhysiologyReference(body), true,
+      'hrv-mode body must be allowed to describe the recording in physiological terms');
+    assert.match(body, /\d/u, 'hrv-mode body must carry the actual numbers');
+    assert.match(body, language === 'zh' ? /每分钟约/u : /beats per minute/u);
+
+    // 2. The direction word is derived from the printed numbers, not from the
+    //    contrast label, so the sentence can always be checked against itself.
+    const baselineBpm = result.physiology_state.phases.baseline.meanHeartRateBpm;
+    const reflectionBpm = result.physiology_state.phases.reflection.meanHeartRateBpm;
+    const shorter = language === 'zh' ? /心跳间隔平均短了一点/u : /got a little shorter/u;
+    const longer = language === 'zh' ? /心跳间隔平均长了一点/u : /got a little longer/u;
+    assert.match(body, reflectionBpm > baselineBpm ? shorter : longer);
+
+    // 3. It still makes no claim about the participant's inner state.
+    assert.deepEqual(__testables.explanatoryClaimsIn(body), []);
+
+    // 4. The baseline confound is stated in every branch, not only where it
+    //    happens to flatter the reading.
+    assert.match(body, language === 'zh' ? /不是静息状态/u : /not a resting state/u);
+  }
+});
+
+test('FIREWALL v2: context_only still forbids every physiological statement', () => {
+  // Rule 3 splits the two modes. hrv mode may describe the recording; the
+  // context_only mode captured nothing, so any statement that something WAS
+  // measured would be fabricated. That ban is not relaxed here — it is widened
+  // from the body sentence to the whole generated surface.
+  //
+  // The one thing context_only must still be able to say is that nothing was
+  // captured. So the rule is stated exactly: every physiology mention in this
+  // mode has to sit in a NEGATED sentence, and no physiological value may
+  // appear at all.
+  const NEGATION = /\b(?:no|not|never|none|nothing)\b|不|没有|未|无法|不适用/iu;
+  const sentencesOf = (text) => String(text).split(/(?<=[.。;；!！?？])\s*/u).filter(Boolean);
+
+  for (const language of ['en', 'zh']) {
+    const request = __testables.validateRequest({ ...baseRequest('context_only'), language });
+    const result = composeAnalysisResponse(rawExtraction, request);
+    const { fields } = __testables.collectGeneratedUserText(request, result);
+    assert.ok(fields.length >= 8, 'the scan surface must not be empty');
+
+    for (const { field, text } of fields) {
+      for (const sentence of sentencesOf(text)) {
+        if (!__testables.containsPhysiologyReference(sentence)) continue;
+        assert.match(
+          sentence,
+          NEGATION,
+          `context_only asserted physiology instead of denying it, in ${field}: ${sentence}`,
+        );
+        assert.equal(
+          /\d/u.test(sentence),
+          false,
+          `context_only produced a physiological value in ${field}: ${sentence}`,
+        );
+      }
+    }
+
+    // The body is the fixed absence line and nothing more.
+    assert.equal(
+      result.settling_summary.body,
+      language === 'zh' ? '本次未采集生理信号。' : 'No physiological signal was captured this time.',
+    );
+  }
+
+  // And the plural forms are actually covered. "heartbeats" used to slip past
+  // /\bheartbeat\b/ untouched, which made this ban weaker than it read.
+  assert.equal(__testables.containsPhysiologyReference('the gap between heartbeats'), true);
+  assert.equal(__testables.containsPhysiologyReference('two heart rates'), true);
+});
+
+test("FIREWALL v2: the participant's own words are never flagged", () => {
+  // If the participant wrote 「我很放松」, that span belongs on screen: it is
+  // evidence, not a system claim. The exemption is verbatim verification
+  // against their own writing, not a blanket pass for anything in quotes.
+  const context = '我想要一个安静的森林氛围。我很放松，但今天很累。';
+  const extraction = structuredClone(rawExtraction);
+  extraction.sensory_intent.preset = 'warm_dim_cocoon';
+  extraction.sensory_intent.preset_evidence = '我很放松';
+  const request = __testables.validateRequest({
+    ...baseRequest('context_only'),
+    context,
+    language: 'zh',
+  });
+  const result = composeAnalysisResponse(extraction, request);
+
+  // The quote really is rendered, verbatim, 放松 and all.
+  assert.match(result.settling_summary.environment, /「我很放松」/u);
+  // And the audit over the whole response stays clean.
+  assert.deepEqual(__testables.auditExplanatoryClaims(request, result), []);
+
+  // A quote the SYSTEM invented is not exempt: only verbatim spans are.
+  const invented = '因为你提到「我很紧张」，我们调暗了灯光。';
+  assert.deepEqual(
+    __testables.explanatoryClaimsIn(invented, { userAuthoredText: context }),
+    ['紧张'],
+  );
+});
+
+test('FIREWALL v2: describing the environment is not a claim about the participant', () => {
+  // "清凉平静水域" / "cool calm water" is a preset; "放松的环境" is a room.
+  // Neither says the participant is calm.
+  assert.deepEqual(
+    __testables.explanatoryClaimsIn('我们把整体氛围调成「清凉平静水域」的感觉。', {
+      exempt: ['清凉平静水域'],
+    }),
+    [],
+  );
+  assert.deepEqual(__testables.explanatoryClaimsIn('We set the overall mood to a cool calm water.'), []);
+  assert.deepEqual(__testables.explanatoryClaimsIn('这是为你搭的放松环境，也是你描述的放松的环境。'), []);
+  // Naming a metric is not asserting one about this participant...
+  assert.deepEqual(__testables.explanatoryClaimsIn('it does not generate a stress score'), []);
+  assert.deepEqual(__testables.explanatoryClaimsIn('不生成压力分数'), []);
+  // ...but attaching it to them is.
+  assert.deepEqual(__testables.explanatoryClaimsIn('your stress level is high'), ['stress']);
+  assert.deepEqual(__testables.explanatoryClaimsIn('你的压力分数是 82'), ['压力']);
+});
+
+test('FIREWALL v2: the whole generated surface is clean in every physiology branch', () => {
+  // One pass over every field ExplanationView renders, for each contrast
+  // direction and both languages, so a regression in any single branch is
+  // caught by name rather than by the one fixture that happens to be tested.
+  const recovering = {
+    ...physiology,
+    baselineSamples: makeSamples([755, 745], 200, 0, false, baselineDrift),
+    samples: makeSamples([950, 940], 130, 210),
+  };
+  const fixtures = [
+    ['activation_like', physiology],
+    ['recovery_like', recovering],
+    ['stable', flatPhysiology],
+    ['context_only', null],
+  ];
+  for (const [name, fixture] of fixtures) {
+    for (const language of ['en', 'zh']) {
+      const request = __testables.validateRequest(fixture
+        ? { ...baseRequest(), physiology: fixture, language }
+        : { ...baseRequest('context_only'), language });
+      const result = composeAnalysisResponse(rawExtraction, request);
+      const violations = __testables.auditExplanatoryClaims(request, result);
+      assert.deepEqual(
+        violations,
+        [],
+        `${name}/${language} produced explanatory claims: ${JSON.stringify(violations)}`,
+      );
+    }
+  }
+});
+
+test('FIREWALL v2: the body is absent from the payload actually sent to the model', async () => {
+  // The old proxy for this was "no physiology term appears in `body`" — an
+  // inference that stops holding the moment `body` is allowed to contain
+  // physiology, which is what this round does. Assert the structural fact
+  // instead, on the request objects the provider SDKs are actually handed.
+  const request = __testables.validateRequest(baseRequest());
+  const result = composeAnalysisResponse(rawExtraction, request);
+  const summary = result.settling_summary;
+
+  let captured = null;
+  const capture = async (joined) => { captured = joined; return ''; };
+  await __testables.smoothSettlingSummary(summary.sentences, 'en', capture);
+  assert.ok(typeof captured === 'string' && captured.length > 0);
+
+  const payloads = [
+    JSON.stringify(__testables.geminiProsePayload(captured, 'en', 'gemini-3.5-flash', undefined)),
+    JSON.stringify(__testables.azureProsePayload(captured, 'en', 'gpt-5.1')),
+  ];
+  for (const payload of payloads) {
+    assert.equal(payload.includes(summary.body), false, 'the body sentence reached the model payload');
+    // Not just the whole string: none of the physiology the body carries is in
+    // there either, in any form.
+    assert.equal(__testables.containsPhysiologyReference(payload), false);
+    const bpm = result.physiology_state.phases.reflection.meanHeartRateBpm.toFixed(1);
+    assert.equal(payload.includes(bpm), false, `a physiology number (${bpm}) reached the model payload`);
+    // The environment + tradeoff sentences, which ARE eligible, are present.
+    assert.ok(payload.includes(summary.environment.slice(0, 40)));
+  }
+});
+
+// --- section 4: the preset rationale is now bilingual ------------------------
+
+test('evidence base: every preset carries an English rationale, with its hedges intact', () => {
+  const presets = __testables.evidenceBase.sensory_mapping.presets;
+  for (const [id, preset] of Object.entries(presets)) {
+    for (const field of ['rationale_effect', 'rationale_scene', 'rationale_effect_en', 'rationale_scene_en']) {
+      assert.equal(typeof preset[field], 'string', `${id}.${field} must be a string`);
+      assert.ok(preset[field].trim().length > 0, `${id}.${field} must not be empty`);
+    }
+  }
+
+  // The qualifiers are the point of these strings, not decoration. Each of
+  // these is a claim the translation is NOT allowed to strengthen.
+  assert.match(presets.warm_dim_cocoon.rationale_effect_en, /not active sedation/u);
+  assert.match(presets.warm_dim_cocoon.rationale_effect_en, /avoiding a rise in alertness/u);
+  // 助 = aids, never causes / produces.
+  assert.match(presets.cool_calm_water.rationale_effect_en, /\baids\b/u);
+  assert.match(presets.open_bright_meadow.rationale_effect_en, /honest trade-off/u);
+  assert.match(presets.soft_neutral_default.rationale_effect_en, /no therapeutic claim/u);
+  assert.match(presets.soft_neutral_default.rationale_scene_en, /non-committal/u);
+  for (const preset of Object.values(presets)) {
+    // No translation may promise an outcome the Chinese does not.
+    assert.equal(/\b(?:will|guarantee[sd]?|proven to|cures?|treats?)\b/iu.test(preset.rationale_effect_en), false);
+  }
+
+  // Additive display fields only: the version moves by a patch, and nothing
+  // about the mapping bands changed with it.
+  assert.equal(__testables.evidenceBase.version, 'softlanding-evidence-v1.2.1');
+});

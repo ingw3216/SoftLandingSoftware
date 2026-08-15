@@ -6,3 +6,6 @@ app/dist/
 app/logs/
 app/research_logs/
 *.log
+tools/sa3
+app/public/audios/pending_review/
+_gitlocks_to_delete/

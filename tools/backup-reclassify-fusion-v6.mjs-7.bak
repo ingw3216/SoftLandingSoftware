@@ -1,0 +1,172 @@
+#!/usr/bin/env node
+// Re-label historical fusion records under the v6 rule table. REPORT ONLY.
+//
+// This script NEVER writes to research_logs/ or logs/. It reads them, recomputes
+// what the CURRENT rule table would have produced for each record, and prints a
+// reclassification report. Redirect stdout if you want to keep it.
+//
+// It does not reimplement the rule table: it imports the shipping `fuseEvidence`
+// and feeds it the fields each historical record already carries. A reimplemented
+// table would silently drift from the code it claims to describe; this cannot.
+//
+// Usage:
+//   node tools/reclassify-fusion-v6.mjs                 # app/research_logs/*.jsonl
+//   node tools/reclassify-fusion-v6.mjs path [path...]  # explicit .jsonl files
+//   node tools/reclassify-fusion-v6.mjs --json          # machine-readable output
+//
+// Companion prose (what changed and why): docs/fusion-policy-v5-to-v6.md
+
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { __testables, MAPPING_POLICY } from '../app/services/analysisEngine.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const RESEARCH_DIR = path.join(__dirname, '..', 'app', 'research_logs');
+
+const args = process.argv.slice(2);
+const asJson = args.includes('--json');
+const explicit = args.filter((a) => !a.startsWith('--'));
+const files = explicit.length > 0
+  ? explicit
+  : (fs.existsSync(RESEARCH_DIR)
+    ? fs.readdirSync(RESEARCH_DIR).filter((f) => f.endsWith('.jsonl')).map((f) => path.join(RESEARCH_DIR, f))
+    : []);
+
+// The SAM self-report scale changed from 1-9 to 1-7 partway through data
+// collection, but the activation thresholds (<=2 low, >=6 high) never did. A
+// record captured on the 1-9 instrument therefore had 1-7 thresholds applied to
+// it. That is a property of the ORIGINAL v5 run, not something v6 introduces —
+// this reclassification reproduces it faithfully so old and new labels stay
+// comparable — but any record flagged here has a confounded activation label and
+// should be reported as such rather than pooled with 1-7 records.
+const LEGACY_SAM = 'SAM-VALENCE-AROUSAL-1-9';
+
+const records = [];
+for (const file of files) {
+  let content;
+  try { content = fs.readFileSync(file, 'utf8'); }
+  catch { console.error(`skip (unreadable): ${file}`); continue; }
+  content.split('\n').forEach((line, index) => {
+    if (!line.trim()) return;
+    let entry;
+    try { entry = JSON.parse(line); } catch { return; }
+    // research_logs jsonl wraps the response in `aiOutput`; a session JSON
+    // history entry uses `aiResult`. Accept a bare response too.
+    const output = entry.aiOutput || entry.aiResult || (entry.fusion ? entry : null);
+    if (!output || !output.fusion) return;
+    records.push({ file: path.basename(file), line: index + 1, entry, output });
+  });
+}
+
+const classify = ({ output }) => {
+  const fusion = output.fusion;
+  const physiology = output.physiology_state;
+  const narrative = output.narrative_state;
+  const inputMode = output.input_mode || (physiology ? 'hrv_context' : 'context_only');
+
+  // Reconstruct exactly the four arguments fuseEvidence was called with. A
+  // record missing any of them cannot be re-labelled and is reported as such
+  // rather than guessed at.
+  if (!narrative || typeof narrative.selfReportedActivation !== 'string') {
+    return { status: 'undecidable', reason: 'missing narrative_state.selfReportedActivation' };
+  }
+  if (inputMode === 'hrv_context' && (!physiology || !physiology.change || !physiology.change.direction)) {
+    return { status: 'undecidable', reason: 'missing physiology_state.change.direction' };
+  }
+
+  const v6 = __testables.fuseEvidence(
+    { selfReportedActivation: narrative.selfReportedActivation, uncertainty: narrative.uncertainty || 'high' },
+    physiology ? { quality: physiology.quality, change: physiology.change } : null,
+    inputMode,
+    output.self_report || null,
+  );
+
+  return {
+    status: 'ok',
+    v5: { status: fusion.status, resolution_reason: fusion.resolution_reason || null },
+    v6: { status: v6.status, resolution_reason: v6.resolution_reason },
+    statusChanged: fusion.status !== v6.status,
+    reasonChanged: (fusion.resolution_reason || null) !== v6.resolution_reason,
+    activation: output.self_report
+      ? (output.self_report.arousal <= 2 ? 'low' : output.self_report.arousal >= 6 ? 'high' : 'moderate')
+      : narrative.selfReportedActivation,
+    activationSource: output.self_report ? 'self_report' : 'narrative',
+    direction: physiology?.change?.direction ?? null,
+    legacySamScale: output.self_report?.instrument === LEGACY_SAM,
+    recordedPolicyVersion: output.policy_version || null,
+  };
+};
+
+const results = records.map((record) => ({ ...record, verdict: classify(record) }));
+const ok = results.filter((r) => r.verdict.status === 'ok');
+const statusChanged = ok.filter((r) => r.verdict.statusChanged);
+const reasonOnly = ok.filter((r) => !r.verdict.statusChanged && r.verdict.reasonChanged);
+const undecidable = results.filter((r) => r.verdict.status === 'undecidable');
+const legacyScale = ok.filter((r) => r.verdict.legacySamScale);
+
+if (asJson) {
+  console.log(JSON.stringify({
+    currentPolicyVersion: MAPPING_POLICY.version,
+    filesScanned: files.length,
+    recordsWithFusion: records.length,
+    statusChanged: statusChanged.length,
+    resolutionReasonOnlyChanged: reasonOnly.length,
+    undecidable: undecidable.length,
+    legacySamScaleRecords: legacyScale.length,
+    records: results.map(({ file, line, verdict }) => ({ file, line, ...verdict })),
+  }, null, 2));
+  process.exit(0);
+}
+
+const pad = (value, width) => String(value).padEnd(width);
+console.log(`fusion reclassification report  (current policy: ${MAPPING_POLICY.version})`);
+console.log(`READ-ONLY — no log file is modified by this script.\n`);
+console.log(`files scanned          : ${files.length}`);
+console.log(`records carrying fusion: ${records.length}`);
+console.log(`status changed         : ${statusChanged.length}`);
+console.log(`reason-only changed    : ${reasonOnly.length}`);
+console.log(`undecidable            : ${undecidable.length}`);
+
+if (statusChanged.length > 0) {
+  console.log('\n--- STATUS CHANGED (read these v5 records under the new v6 status) ---');
+  console.log(`${pad('file', 20)} ${pad('ln', 4)} ${pad('act', 9)} ${pad('dir', 16)} v5 -> v6`);
+  for (const { file, line, verdict } of statusChanged) {
+    console.log(
+      `${pad(file, 20)} ${pad(line, 4)} ${pad(verdict.activation, 9)} ${pad(verdict.direction, 16)} `
+      + `${verdict.v5.status} -> ${verdict.v6.status}`
+      + (verdict.legacySamScale ? '   [1-9 SAM: confounded]' : ''),
+    );
+  }
+}
+
+if (reasonOnly.length > 0) {
+  console.log('\n--- RESOLUTION_REASON CHANGED, STATUS UNCHANGED (diagnostic only) ---');
+  for (const { file, line, verdict } of reasonOnly) {
+    console.log(
+      `${pad(file, 20)} ${pad(line, 4)} ${pad(verdict.v6.status, 40)} `
+      + `${verdict.v5.resolution_reason || '(absent)'} -> ${verdict.v6.resolution_reason}`,
+    );
+  }
+}
+
+if (undecidable.length > 0) {
+  console.log('\n--- UNDECIDABLE (record lacks the fields the rule table reads) ---');
+  for (const { file, line, verdict } of undecidable) {
+    console.log(`${pad(file, 20)} ${pad(line, 4)} ${verdict.reason}`);
+  }
+}
+
+if (legacyScale.length > 0) {
+  console.log(`\n--- CAVEAT: ${legacyScale.length} record(s) used the ${LEGACY_SAM} instrument ---`);
+  console.log('The activation thresholds (<=2 low, >=6 high) are defined on the 1-7 scale and were');
+  console.log('applied unchanged to these 1-9 ratings, both in the original v5 run and here. The');
+  console.log('reclassification is therefore faithful to the code, but the activation label for');
+  console.log('these records is confounded by the scale change and should not be pooled with 1-7');
+  console.log('records without saying so.');
+  for (const { file, line, verdict } of legacyScale) {
+    console.log(`  ${pad(file, 20)} ${pad(line, 4)} activation=${verdict.activation} direction=${verdict.direction}`);
+  }
+}
+
+console.log('\nSee docs/fusion-policy-v5-to-v6.md for the mapping rules in prose.');

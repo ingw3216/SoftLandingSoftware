@@ -13,17 +13,55 @@ interface VoiceInputProps {
 type VoiceStatus = 'idle' | 'requesting' | 'recording' | 'processing';
 
 const MICROPHONE_PERMISSION_TIMEOUT_MS = 10_000;
-const MAX_RECORDING_SECONDS = 120;
+// 60 s is well past any reflection answer we have seen, and halving the old cap
+// halves the worst-case upload that has to fit inside the transcription budget.
+const MAX_RECORDING_SECONDS = 60;
+
+// Speech transcription is mono and band-limited; the browser default of stereo
+// 48 kHz at ~128 kbps was producing roughly 5x more audio than the model needs,
+// and base64 then added another ~33% on top. Requesting mono 16 kHz and pinning
+// the Opus bitrate keeps a full 60 s clip small enough that upload time stops
+// competing with the model's own budget. These are non-exact ("ideal")
+// constraints, so a device that cannot honour them still records.
+const AUDIO_CONSTRAINTS: MediaTrackConstraints = {
+  channelCount: 1,
+  sampleRate: 16_000,
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+};
+
+const RECORDER_MIME_CANDIDATES = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus'];
+const RECORDER_BITS_PER_SECOND = 24_000;
+
+// Safari supports neither container above and throws on an unknown mimeType, so
+// every option here is feature-detected and the caller falls back to the bare
+// constructor (browser defaults) when nothing matches.
+const recorderOptions = (): MediaRecorderOptions | undefined => {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') return undefined;
+  const mimeType = RECORDER_MIME_CANDIDATES.find((candidate) => MediaRecorder.isTypeSupported(candidate));
+  if (!mimeType) return undefined;
+  return { mimeType, audioBitsPerSecond: RECORDER_BITS_PER_SECOND };
+};
 
 const VoiceInput: React.FC<VoiceInputProps> = ({ onTextGenerated, onBusyChange, language, guideText }) => {
   const [status, setStatus] = useState<VoiceStatus>('idle');
   const [recordingTime, setRecordingTime] = useState(0);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  // Mirrors lastFailedBlobRef for rendering only: a ref change cannot re-render,
+  // and the retry button has to appear together with the error it belongs to.
+  const [canRetry, setCanRetry] = useState(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
   const timerRef = useRef<number | null>(null);
   const autoStopRef = useRef<number | null>(null);
+  // A failed transcription used to discard the audio, so a network hiccup cost
+  // the participant the whole recording. The blob is kept here until a retry
+  // succeeds or a new recording starts.
+  const lastFailedBlobRef = useRef<Blob | null>(null);
+  const lastFailedDurationRef = useRef<number>(0);
+  const recordingStartedAtRef = useRef<number | null>(null);
   const txt = getTexts(language);
 
   const clearTimers = () => {
@@ -74,9 +112,42 @@ const VoiceInput: React.FC<VoiceInputProps> = ({ onTextGenerated, onBusyChange, 
     recorder.stop();
   };
 
+  // Single transcription path, shared by "recording just stopped" and "user
+  // pressed retry", so a retry is byte-for-byte the same request as the attempt
+  // that failed and no re-recording is involved.
+  const runTranscription = async (audioBlob: Blob, durationMs: number) => {
+    setVoiceError(null);
+    setCanRetry(false);
+    setStatus('processing');
+    try {
+      const transcript = await processVoiceInput(audioBlob, language, durationMs);
+      lastFailedBlobRef.current = null;
+      lastFailedDurationRef.current = 0;
+      onTextGenerated(transcript);
+    } catch (error: any) {
+      console.error('Voice processing failed', error);
+      lastFailedBlobRef.current = audioBlob;
+      lastFailedDurationRef.current = durationMs;
+      setCanRetry(true);
+      setVoiceError(error?.message || (language === 'zh' ? '语音转写失败，请重试。' : 'Voice transcription failed. Please try again.'));
+    } finally {
+      setStatus('idle');
+    }
+  };
+
+  const retryTranscription = () => {
+    const audioBlob = lastFailedBlobRef.current;
+    if (!audioBlob || status !== 'idle') return;
+    void runTranscription(audioBlob, lastFailedDurationRef.current);
+  };
+
   const startRecording = async () => {
     if (status !== 'idle') return;
     setVoiceError(null);
+    // Starting a fresh recording is an explicit decision to abandon the old one.
+    setCanRetry(false);
+    lastFailedBlobRef.current = null;
+    lastFailedDurationRef.current = 0;
     setStatus('requesting');
 
     let streamPromise: Promise<MediaStream> | null = null;
@@ -87,7 +158,7 @@ const VoiceInput: React.FC<VoiceInputProps> = ({ onTextGenerated, onBusyChange, 
       if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
         throw new Error('microphone_api_unavailable');
       }
-      streamPromise = navigator.mediaDevices.getUserMedia({ audio: true });
+      streamPromise = navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
       const timeoutPromise = new Promise<never>((_, reject) => {
         permissionTimer = window.setTimeout(() => {
           permissionTimedOut = true;
@@ -98,7 +169,15 @@ const VoiceInput: React.FC<VoiceInputProps> = ({ onTextGenerated, onBusyChange, 
       if (permissionTimer !== null) window.clearTimeout(permissionTimer);
       mediaStreamRef.current = stream;
 
-      const mediaRecorder = new MediaRecorder(stream);
+      const options = recorderOptions();
+      let mediaRecorder: MediaRecorder;
+      try {
+        mediaRecorder = options ? new MediaRecorder(stream, options) : new MediaRecorder(stream);
+      } catch {
+        // Some builds accept the mimeType in isTypeSupported but still reject
+        // the options object; browser defaults are always constructible.
+        mediaRecorder = new MediaRecorder(stream);
+      }
       mediaRecorderRef.current = mediaRecorder;
       chunksRef.current = [];
 
@@ -109,22 +188,22 @@ const VoiceInput: React.FC<VoiceInputProps> = ({ onTextGenerated, onBusyChange, 
       mediaRecorder.onstop = async () => {
         clearTimers();
         const audioBlob = new Blob(chunksRef.current, { type: mediaRecorder.mimeType || 'audio/webm' });
-        setStatus('processing');
-        try {
-          const transcript = await processVoiceInput(audioBlob, language);
-          onTextGenerated(transcript);
-        } catch (error: any) {
-          console.error('Voice processing failed', error);
-          setVoiceError(error?.message || (language === 'zh' ? '语音转写失败，请重试。' : 'Voice transcription failed. Please try again.'));
-        } finally {
-          stopTracks();
-          mediaRecorderRef.current = null;
-          setStatus('idle');
-        }
+        const durationMs = recordingStartedAtRef.current === null
+          ? 0
+          : Date.now() - recordingStartedAtRef.current;
+        recordingStartedAtRef.current = null;
+        // Release the microphone before uploading rather than after: the clip is
+        // already captured, and a retry reuses the blob, never the stream.
+        stopTracks();
+        mediaRecorderRef.current = null;
+        await runTranscription(audioBlob, durationMs);
       };
 
       mediaRecorder.onerror = () => {
         clearTimers();
+        // Otherwise a later onstop would report the duration of a recording that
+        // never really happened.
+        recordingStartedAtRef.current = null;
         stopTracks();
         mediaRecorderRef.current = null;
         setStatus('idle');
@@ -132,6 +211,7 @@ const VoiceInput: React.FC<VoiceInputProps> = ({ onTextGenerated, onBusyChange, 
       };
 
       mediaRecorder.start();
+      recordingStartedAtRef.current = Date.now();
       setRecordingTime(0);
       setStatus('recording');
       autoStopRef.current = window.setTimeout(stopRecording, MAX_RECORDING_SECONDS * 1000);
@@ -159,6 +239,16 @@ const VoiceInput: React.FC<VoiceInputProps> = ({ onTextGenerated, onBusyChange, 
             <span>{voiceError}</span>
             <button type="button" onClick={() => setVoiceError(null)} className="shrink-0 text-rose-400 hover:text-rose-700" aria-label={language === 'zh' ? '关闭语音错误' : 'Dismiss voice error'}>×</button>
           </div>
+          {canRetry && status === 'idle' ? (
+            <div className="mt-2 flex items-center gap-2">
+              <button type="button" onClick={retryTranscription} className="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-bold text-white transition-colors hover:bg-rose-700">
+                {language === 'zh' ? '重试转写' : 'Retry'}
+              </button>
+              <span className="text-[11px] font-normal text-rose-500">
+                {language === 'zh' ? '录音已保留，无需重录' : 'Your recording was kept — no need to record again'}
+              </span>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -179,7 +269,7 @@ const VoiceInput: React.FC<VoiceInputProps> = ({ onTextGenerated, onBusyChange, 
         ) : status === 'processing' ? (
           <div role="status" className="flex items-center gap-2 rounded-full border border-stone-200 bg-white/95 px-3 py-2 text-xs font-bold text-stone-600 shadow-md">
             <svg className="h-4 w-4 animate-spin text-rose-500" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="3" className="opacity-25" /><path d="M21 12a9 9 0 00-9-9" stroke="currentColor" strokeWidth="3" strokeLinecap="round" /></svg>
-            {txt.voiceProcessing} · {language === 'zh' ? '最长 35 秒' : '35 s maximum'}
+            {txt.voiceProcessing} · {language === 'zh' ? `最长 ${MAX_RECORDING_SECONDS} 秒` : `${MAX_RECORDING_SECONDS} s maximum`}
           </div>
         ) : (
           <button type="button" onClick={startRecording} className="flex h-10 w-10 items-center justify-center rounded-full border border-stone-200 bg-white text-stone-400 shadow-sm transition-all hover:bg-rose-50 hover:text-rose-500" title={language === 'zh' ? '语音输入（忠实转写）' : 'Voice input (faithful transcript)'} aria-label={language === 'zh' ? '开始语音输入' : 'Start voice input'}>

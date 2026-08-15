@@ -1,6 +1,6 @@
 {
-  "version": "softlanding-evidence-v1.2.0",
-  "updated": "2026-08-13",
+  "version": "softlanding-evidence-v1.2.2",
+  "updated": "2026-08-14",
   "epistemic_posture": {
     "physiology": "PPG-derived pulse-rate variability is descriptive, contextual evidence. It is not an emotion detector and is never used alone to label an emotion.",
     "narrative": "Only emotions and needs explicitly stated by the user may be represented as such. Model-added emotion labels are prohibited.",
@@ -69,7 +69,9 @@
         "sound_character": "quiet_nature",
         "evidence_ids": ["LIGHT-NONALERTING-2025", "ART-1995", "BIOPHILIC-2014"],
         "rationale_effect": "低melanopic、非警觉光 + 低音量自然声，降唤起（非主动镇静，而是避免升警觉）",
-        "rationale_scene": "Refuge/庇护原型（Browning 2014; Appleton 1975）"
+        "rationale_effect_en": "Low-melanopic, non-alerting light + low-volume nature sound, lowering arousal (not active sedation, but avoiding a rise in alertness)",
+        "rationale_scene": "Refuge/庇护原型（Browning 2014; Appleton 1975）",
+        "rationale_scene_en": "Refuge / shelter archetype (Browning 2014; Appleton 1975)"
       },
       "cool_calm_water": {
         "label_zh": "清凉平静水域",
@@ -84,7 +86,9 @@
         "sound_character": "water",
         "evidence_ids": ["SOUND-NATURE-2021", "SRT-1991", "BIOPHILIC-2014", "TYPOLOGY-2010"],
         "rationale_effect": "自然水声助副交感恢复（Buxton 2021），慢速纹理",
-        "rationale_scene": "Presence of Water 原型 + 实证滨水类（Korpela 2010）"
+        "rationale_effect_en": "Nature water sound aids parasympathetic recovery (Buxton 2021); slow texture",
+        "rationale_scene": "Presence of Water 原型 + 实证滨水类（Korpela 2010）",
+        "rationale_scene_en": "Presence of Water archetype + empirical waterside category (Korpela 2010)"
       },
       "open_bright_meadow": {
         "label_zh": "开阔明亮草地",
@@ -99,7 +103,9 @@
         "sound_character": "quiet_nature",
         "evidence_ids": ["SOUND-NATURE-2021", "SRT-1991", "BIOPHILIC-2014", "TYPOLOGY-2010"],
         "rationale_effect": "自然声助恢复；更亮=升唤起的诚实权衡（Siraji 2025）",
-        "rationale_scene": "Prospect/开阔原型 + 实证managed-nature类"
+        "rationale_effect_en": "Nature sound aids recovery; brighter = raises arousal, kept as an honest trade-off (Siraji 2025)",
+        "rationale_scene": "Prospect/开阔原型 + 实证managed-nature类",
+        "rationale_scene_en": "Prospect / open-outlook archetype + empirical managed-nature category"
       },
       "soft_neutral_default": {
         "label_zh": "柔和中性（默认）",
@@ -114,7 +120,9 @@
         "sound_character": "minimal",
         "evidence_ids": [],
         "rationale_effect": "保守回退，最小唤起，无疗效声明",
-        "rationale_scene": "非承诺基线"
+        "rationale_effect_en": "Conservative fallback, minimal arousal, no therapeutic claim",
+        "rationale_scene": "非承诺基线",
+        "rationale_scene_en": "A non-committal baseline"
       }
     },
     "sound_character_priority": {
@@ -317,7 +325,7 @@
       "citation": "Shao, Man, & Lee (2024). The effect of slow-paced breathing on cardiovascular and emotion functions. Mindfulness; plus Laborde et al. (2022). Effects of voluntary slow breathing on heart rate and heart rate variability. Psychophysiology 59(1):e13952.",
       "doi": "10.1007/s12671-023-02294-2",
       "url": "https://doi.org/10.1007/s12671-023-02294-2",
-      "supports": "Slow-paced breathing (~0.1 Hz) is associated with increased vagally mediated HRV; a second reference (Laborde et al. 2022, Psychophysiology, DOI 10.1111/psyp.13952) summarizes effects on HR and HRV. Catalog-only for R1; breathing pacing is R3/physiology scope."
+      "supports": "Slow-paced breathing (~0.1 Hz) is associated with increased vagally mediated HRV; a second reference (Laborde et al. 2022, Psychophysiology, DOI 10.1111/psyp.13952) summarizes effects on HR and HRV."
     },
     {
       "id": "ART-1995",

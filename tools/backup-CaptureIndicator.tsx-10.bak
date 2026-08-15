@@ -1,0 +1,114 @@
+import React from 'react';
+import { Language } from '../types';
+import { getTexts } from '../utils/translations';
+
+// 统一的「正在采集生理数据」指示。
+//
+// 只负责显示：它不读写任何 ref、不触发任何采集、不参与请求体。所有数值都由
+// App.tsx 从已有的 state 派生后传进来（基线用 baselineLiveSamples /
+// baselineProgressSeconds，反思用 currentLiveSamples / reflectionDurationSeconds，
+// 体验段用一直被赋值却从未渲染过的 settlingSampleCount）。
+//
+// 三个阶段共用同一套视觉，被试因此能在整段流程里认出「同一个东西还在记录」。
+export type CapturePhase = 'baseline' | 'reflection' | 'settling';
+
+export type CaptureState = 'recording' | 'waiting' | 'done';
+
+interface CaptureIndicatorProps {
+  language: Language;
+  /** null = 当前没有任何阶段在采集（常驻指示器的待机态） */
+  phase: CapturePhase | null;
+  /** 串口传感器是否已连接 */
+  connected: boolean;
+  state: CaptureState;
+  /** 已采到的心跳间期数 */
+  beats: number;
+  /** 本阶段已记录的秒数 */
+  seconds: number;
+  /** 常驻的轻量形态：单行、无脚注 */
+  compact?: boolean;
+  /** 是否显示「只记录间隔、不实时判读」的脚注 */
+  showNote?: boolean;
+  className?: string;
+}
+
+const TONE: Record<CapturePhase, { dot: string; text: string; border: string; bg: string }> = {
+  baseline: { dot: 'bg-indigo-500', text: 'text-indigo-700', border: 'border-indigo-200', bg: 'bg-indigo-50/70' },
+  reflection: { dot: 'bg-teal-500', text: 'text-teal-700', border: 'border-teal-200', bg: 'bg-teal-50/70' },
+  settling: { dot: 'bg-emerald-500', text: 'text-emerald-700', border: 'border-emerald-200', bg: 'bg-emerald-50/70' },
+};
+
+const IDLE_TONE = { dot: 'bg-stone-300', text: 'text-stone-500', border: 'border-stone-200', bg: 'bg-stone-50/80' };
+
+const formatElapsed = (totalSeconds: number) => {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  return `${Math.floor(safe / 60)}:${String(safe % 60).padStart(2, '0')}`;
+};
+
+const CaptureIndicator: React.FC<CaptureIndicatorProps> = ({
+  language,
+  phase,
+  connected,
+  state,
+  beats,
+  seconds,
+  compact = false,
+  showNote = false,
+  className = '',
+}) => {
+  const txt = getTexts(language);
+  const recording = connected && state === 'recording';
+  const tone = connected && phase ? TONE[phase] : IDLE_TONE;
+
+  const phaseLabel = phase === 'baseline'
+    ? txt.capturePhaseBaseline
+    : phase === 'reflection'
+      ? txt.capturePhaseReflection
+      : phase === 'settling'
+        ? txt.capturePhaseSettling
+        : txt.captureIndicatorLabel;
+
+  const statusLabel = !connected
+    ? txt.captureDisconnected
+    : state === 'recording'
+      ? txt.captureRecording
+      : state === 'done'
+        ? txt.captureDone
+        : txt.captureWaiting;
+
+  return (
+    <div
+      className={`rounded-xl border ${tone.border} ${tone.bg} ${compact ? 'px-3 py-2' : 'px-3 py-2.5'} ${className}`}
+      aria-live="polite"
+    >
+      <div className="flex items-center gap-2.5">
+        <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
+          {recording && (
+            <span className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-60 ${tone.dot}`} />
+          )}
+          <span className={`relative inline-flex h-2.5 w-2.5 rounded-full ${tone.dot}`} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className={`text-[11px] font-bold leading-tight ${tone.text}`}>{statusLabel}</div>
+          {!compact && (
+            <div className="mt-0.5 text-[10px] font-semibold leading-tight text-stone-500">{phaseLabel}</div>
+          )}
+        </div>
+        {connected && (
+          <div className="shrink-0 text-right font-mono text-[11px] font-bold tabular-nums text-stone-600">
+            <div>{beats} <span className="font-sans font-semibold text-stone-400">{txt.captureBeatsUnit}</span></div>
+            <div className="text-[10px] text-stone-400">{txt.captureElapsedLabel} {formatElapsed(seconds)}</div>
+          </div>
+        )}
+      </div>
+      {!connected && (
+        <p className="mt-1.5 text-[10px] leading-relaxed text-stone-400">{txt.captureDisconnectedHint}</p>
+      )}
+      {connected && showNote && (
+        <p className="mt-1.5 text-[10px] leading-relaxed text-stone-400">{txt.captureNote}</p>
+      )}
+    </div>
+  );
+};
+
+export default CaptureIndicator;
